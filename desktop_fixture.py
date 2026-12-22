@@ -17,6 +17,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         s=self.server
+        obj=json.loads(data)
+        audio=any(isinstance(item,dict) and item.get("type")=="input_audio"
+                  for msg in obj.get("input",[]) if isinstance(msg,dict)
+                  for item in msg.get("content",[]) if isinstance(msg.get("content"),list))
+        if s.mode.startswith("pool"):
+            s.captures.append((self.headers.get("session-id"),self.headers.get("thread-id"),
+                    obj.get("prompt_cache_key"),self.headers.get("Authorization")=="Bearer synthetic-fixture",
+                    audio,obj.get("reasoning",{}).get("effort")))
+        if audio:
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status":"completed","model":dg.TARGET,
+                 "output":[{"type":"message","content":[{"type":"output_text","text":"AUDIO_OK"}]}]}).encode())
+            return
         s.n+=1
         if s.n==1:
             s.initial_qa=b"RGQA-" in data
@@ -36,7 +51,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 command="Write-Output 'RGQA-"+dg.challenge(seed)[1]+"'"
             if command.startswith("fingerprint"):
                 probe=int(command[-1])
-                samples=Path(__file__).parent/"fixtures"/(dg.TARGET+".json")
+                label="gpt-6.2-astra" if s.mode=="pool62" else dg.TARGET
+                samples=Path(__file__).parent/"fixtures"/(label+".json")
                 seq=json.loads(samples.read_bytes())[probe-1]["text"]
                 command=f"Write-Output 'RGFP{probe} "+" ".join(seq.split())+"'"
             item={"id":"f_"+str(s.n),"type":"function_call","name":"exec_command","call_id":"c_"+str(s.n),
@@ -58,6 +74,7 @@ def run(cli,mode,model,critical,commands):
         server.commands=commands
         server.mode=mode
         server.n=0
+        server.captures=[]
         root=Path(td).resolve()
         home=root/"home"
         home.mkdir()
@@ -72,6 +89,7 @@ check_for_update_on_startup=false
 enabled=false
 [model_providers.fixture]
 name="fixture"
+env_key="FAKE_POOL_KEY"
 base_url="http://127.0.0.1:{server.server_port}/v1"
 wire_api="responses"
 request_max_retries=0
@@ -82,21 +100,25 @@ stream_max_retries=0
                "SYSTEMROOT","COMSPEC","PATH","PATHEXT","WINDIR","TEMP","TMP","PROGRAMFILES",
                "PROGRAMFILES(X86)","PROCESSOR_ARCHITECTURE","SYSTEMDRIVE","USERNAME","USERPROFILE",
                "LOCALAPPDATA","APPDATA","PROGRAMDATA")}
-        env.update(CODEX_HOME=str(home),NO_PROXY="127.0.0.1,localhost",
+        env.update(CODEX_HOME=str(home),FAKE_POOL_KEY="synthetic-fixture",NO_PROXY="127.0.0.1,localhost",
                    HTTP_PROXY="http://127.0.0.1:1",HTTPS_PROXY="http://127.0.0.1:1")
         with patch.dict(os.environ,env,clear=True):
             hook_setup.install(home,app,cli,workspace)
+            if mode.startswith("pool"):
+                before=(home/"hooks.json").read_bytes()
+                hook_setup.install(home,app,cli,workspace)
+                assert (home/"hooks.json").read_bytes()==before
             c=hook_setup.Client(cli,workspace,home)
         runs=[]
         events=[]
         try:
-            data=c.rpc("thread/start",{"model":model, "cwd":str(workspace),"ephemeral":mode not in ("persistent","xhigh"),
+            data=c.rpc("thread/start",{"model":model, "cwd":str(workspace),"ephemeral":mode not in ("persistent","xhigh","pool62","pool63"),
                         "sandbox":"read-only","approvalPolicy":"never","modelProvider":"fixture",
                         "config":{"web_search":"disabled"}})
             assert data["modelProvider"]=="fixture"
             tid=data["thread"]["id"]
             flag="【关键】【指纹】" if mode=="explicit" else ("【关键】" if critical else "")
-            rep=c.rpc("turn/start",{"threadId":tid,"effort":"persistent" if mode=="persistent" else "xhigh","input":[{"type":"text","text":flag+"Test fixture"}]})
+            rep=c.rpc("turn/start",{"threadId":tid,"effort":"persistent" if mode in ("persistent","pool62","pool63") else "xhigh","input":[{"type":"text","text":flag+"Test fixture"}]})
             turnid=rep["turn"]["id"]
             end=time.monotonic()+90
             while True:
@@ -121,6 +143,22 @@ stream_max_retries=0
         with closing(sqlite3.connect(app/"turns.sqlite")) as db:
             stats=db.execute("SELECT critical,reason,misses,passed,requests,tool_checks,blocks FROM turns").fetchall()
             print("stats",stats)
+            if mode.startswith("pool"):
+                assert server.initial_qa and server.initial_fp
+                assert all(x[:4]==(tid,tid,tid,True) for x in server.captures), "different session or authorization"
+                native={x[-1] for x in server.captures if not x[4]}
+                assert len(native)==1
+                print("wire effort",native)
+                if native=={"disabled"}:assert all(x[-1]=="disabled" for x in server.captures)
+                audios=sum(x[4] for x in server.captures)
+                fp=db.execute("select trigger,n,verdict,audio from fp").fetchone()
+                print("matched session-id/thread-id/cache key/credential",len(server.captures),"audio",audios,"fp",fp)
+                if mode=="pool62":
+                    assert audios==1 and fp==("persistent",3,"conflicting","accepted")
+                    assert stats[0][1]=="fingerprint" and stats[0][-1]>=2
+                else:
+                    assert audios==0 and fp==("persistent",3,"consistent","not_triggered")
+                    assert stats[0][3]==2 and stats[0][-1]==0
             if mode in ("persistent","explicit","xhigh"):
                 fps=db.execute("select trigger,n,errors,verdict,prediction,audio from fp").fetchall()
                 print("fingerprint",fps)
@@ -153,3 +191,5 @@ if __name__=="__main__":
     for mode in ("persistent","explicit"):
         run(cli,mode,dg.TARGET,False,["answer","fingerprint1","fingerprint2","fingerprint3","Write-Output 'OK'"])
     run(cli,"xhigh",dg.TARGET,False,["Write-Output 'OK'"])
+    for mode in ("pool62","pool63"):
+        run(cli,mode,dg.TARGET,False,["answer","fingerprint1","fingerprint2","fingerprint3","Write-Output 'OK'"])

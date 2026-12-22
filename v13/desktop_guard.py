@@ -88,10 +88,12 @@ def mismatch(thread,turn,start):
         return False
 
 
-ENGINE_DIGEST = "b6b0bab066479acc780aee69a95e108900bbcfac3c4dd99ce87d54b5ca8651c3"
+PROVIDER_PIN = ""
+ENGINE_DIR = "engine"
+ENGINE_DIGEST = "6980e9f011f71b19fd3dfe5edd0eb2cd2d722a9c26235777b3668f6a667e61f9"
 
 
-def current_effort(p):
+def current_metadata(p):
     # Only the active turn is relevant. Never infer it from preferences or a previous turn.
     if p.get("model")!=TARGET or p.get("agent_id"):
         return None
@@ -108,6 +110,14 @@ def current_effort(p):
         if not path.is_relative_to(LOG.parent/"sessions") or not path.name.endswith("-"+sid+".jsonl"):
             return None
         with path.open("rb") as f:
+            provider=version=None
+            try:
+                first=json.loads(f.readline(2*1024*1024))
+                meta=first.get("payload",{})
+                if first.get("type")=="session_meta" and meta.get("id")==sid:
+                    provider=meta.get("model_provider")
+                    version=meta.get("cli_version")
+            except (ValueError,AttributeError):pass
             end=f.seek(0,2)
             f.seek(max(0,end-2*1024*1024))
             for line in reversed(f.read().splitlines()):
@@ -116,10 +126,14 @@ def current_effort(p):
                 except ValueError:continue
                 q=obj.get("payload") or {}
                 if obj.get("type")=="turn_context" and q.get("turn_id")==tid and q.get("model")==TARGET:
-                    return q.get("effort")
+                    return {"effort":q.get("effort"),"provider":provider,"version":version}
     except (ValueError, OSError, TypeError):
         pass
     return None
+
+
+def current_effort(p):
+    return (current_metadata(p) or {}).get("effort")
 
 
 def dual(prompt):
@@ -138,9 +152,9 @@ def fp_question(row):
         f"下一条是 RGFP{n}。若核验停止，不再尝试工作工具。")
 
 
-def engine(samples):
+def engine(samples,context=None):
     import subprocess
-    folder=HOME/"engine"
+    folder=HOME/ENGINE_DIR
     h=hashlib.sha256()
     for path in sorted(folder.rglob("*")):
         if path.is_file():
@@ -148,7 +162,7 @@ def engine(samples):
     if h.hexdigest()!=ENGINE_DIGEST:
         raise RuntimeError("Engine integrity")
     worker=subprocess.run([sys.executable,"-I","-B","-X","utf8",str(folder/"fp_worker.py")],
-        input=json.dumps(samples).encode(),capture_output=True,timeout=83,check=True,cwd=folder,
+        input=json.dumps({"samples":samples,"context":context or {}}).encode(),capture_output=True,timeout=83,check=True,cwd=folder,
         creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     return json.loads(worker.stdout)
 
@@ -183,7 +197,10 @@ def fp_gate(p,db,key,fp):
     db.execute("UPDATE fp SET n=3,answers='[]',verdict='testing' WHERE key=?",(key,))
     db.commit()   # The audio-only client also runs normal hooks. Do not hold the guard database.
     try:
-        result=engine(answers)
+        meta=current_metadata(p) or {}
+        context=dict(session=p.get("session_id"),cwd=p.get("cwd"),pin=PROVIDER_PIN,
+                     provider=meta.get("provider"),effort=meta.get("effort"),version=meta.get("version"))
+        result=engine(answers,context)
     except Exception:
         result={"verdict":"unavailable","audio":"not_triggered","prediction":None,"confidence":None}
     db.execute("BEGIN IMMEDIATE")
@@ -193,7 +210,7 @@ def fp_gate(p,db,key,fp):
     if result["verdict"]!="consistent" or reason:
         db.execute("UPDATE turns SET reason=CASE WHEN reason='' THEN 'fingerprint' ELSE reason END WHERE key=?",(key,))
         return block(event,"指纹首选 "+str(result["prediction"] or "未知")+"，独立音频 "+result["audio"]+
-                     "，结论 "+result["verdict"]+"。不同回合不能互相担保。"+DENIED)
+                     "，结论 "+result["verdict"]+"。音频通道不能证明池账号身份。"+DENIED)
     return {"systemMessage":"Route Guard · 三条指纹整体与 6.3 最接近，未验证后台身份。"}
 
 
@@ -274,6 +291,11 @@ def run(p,db):
         err=(p.get("error") or "").lower()
         if "audio input is not supported by this model" in err or "does not support audio input" in err:
             s["reason"] = s["reason"] or "audio_rejected"
+    if fp and sample and s["passed"] and not s["reason"]:
+        if event in ("PreModelRequest","PostModelRequest") and (
+                (p.get("attempt_number") or 1)>1 or p.get("status")=="failed"
+                or (p.get("thread_id") and p["thread_id"]!=sid)):
+            s["reason"]="affinity_uncertain"
     if event=="PreToolUse":
         s["tool_checks"]+=1
         if s["passed"]==1 and (not fp or fp["verdict"]=="consistent"):
@@ -282,7 +304,8 @@ def run(p,db):
         s["reason"]="reported_mismatch"
     out={}
     if s["reason"]:
-        reason = {"model_mismatch":"当前模型字段与要求的 gpt-6.3-astra 不符。请选回该模型后重新发起。",
+        reason = {"affinity_uncertain":"交卷后检测到请求失败、重试或线程变化，无法确认账号连续性。",
+                  "model_mismatch":"当前模型字段与要求的 gpt-6.3-astra 不符。请选回该模型后重新发起。",
                   "reported_mismatch":"本轮出现服务端模型不一致告警。",
                   "audio_rejected":"本轮出现明确音频拒绝。",
                   "fingerprint":"指纹或音频核验未通过。",

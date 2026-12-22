@@ -105,20 +105,29 @@ def unpack(data,api,audio,header=None):
 
 
 class Gateway:
-    def __init__(self,session=None,transport=None,timeout=90):
-        self.api=os.environ.get("ASTRA_API","responses")
-        self.url=endpoint(os.environ.get("ASTRA_BASE_URL",""),self.api)
-        self.effort=os.environ.get("ASTRA_EFFORT","persistent")
+    def __init__(self,session=None,transport=None,timeout=90,*,desktop=None):
+        self.api="responses" if desktop else os.environ.get("ASTRA_API","responses")
+        self.url=endpoint(desktop["base"] if desktop else os.environ.get("ASTRA_BASE_URL",""),self.api)
+        self.effort=desktop["effort"] if desktop else os.environ.get("ASTRA_EFFORT","persistent")
         if self.effort not in ("default","low","medium","high","xhigh","max","persistent"):
             raise Stop("invalid_effort")
-        self.session=session or os.environ.get("ASTRA_SESSION_ID") or str(uuid.uuid4())
+        # Codex 0.179.0 maps local Persistent to "disabled" on the Responses wire.
+        # New/unknown versions do not inherit that private encoding for a transport test.
+        if desktop and self.effort=="persistent":
+            self.effort="disabled" if desktop.get("version")=="0.179.0" else "default"
+        self.session=desktop["session"] if desktop else session or os.environ.get("ASTRA_SESSION_ID") or str(uuid.uuid4())
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",self.session):raise Stop("invalid_session")
-        key=os.environ.get("ASTRA_API_KEY","")
+        key=desktop["key"] if desktop else os.environ.get("ASTRA_API_KEY","")
         if not key or re.search(r"\s",key):raise Stop("missing_or_invalid_key")
-        ca=os.environ.get("ASTRA_CA_FILE") or None
+        ca=None if desktop else os.environ.get("ASTRA_CA_FILE") or None
         self.timeout=timeout
         self.calls=0
-        self.client=httpx.Client(headers={"Authorization":"Bearer "+key,"session_id":self.session},
+        headers={"Authorization":"Bearer "+key}
+        if desktop:
+            headers.update({"session-id":self.session,"thread-id":self.session})
+        else:
+            headers["session_id"]=self.session
+        self.client=httpx.Client(headers=headers,
                 verify=ssl.create_default_context(cafile=ca),trust_env=False,follow_redirects=False,
                 timeout=httpx.Timeout(timeout,connect=10),transport=transport)
 

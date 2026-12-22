@@ -137,7 +137,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
             code,status=25,"校验期间回合变化，停止"
     return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
            thread_suffix=thread[-8:],turn_suffix=turn[-8:],scope="live" if live else "history",
-           turn=info,guard=r,fingerprint=fp,diagnostic_counts=log_counts,backend_identity="unknown",
+           turn=info,guard=r,fingerprint=fp,diagnostic_counts=log_counts,backend_identity="unknown",pool_account_identity="unknown",
            status=status,code=code)
 
 

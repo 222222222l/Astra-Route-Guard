@@ -74,6 +74,27 @@ class Hybrid(unittest.TestCase):
         self.call("PreModelRequest",model="other")
         self.assertEqual(self.verdict(),21)
 
+    def test_retry_after_fingerprint_invalidates(self):
+        self.question()
+        self.probe(d.TARGET,"not_triggered")
+        self.call("PreModelRequest",attempt_number=2)
+        out=self.tool("Write-Output 'STOP'")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"],"deny")
+        self.assertEqual(self.row("turns")["reason"],"affinity_uncertain")
+        self.assertEqual(self.verdict(),21)
+
+    def test_failure_during_samples(self):
+        self.question()
+        self.reply(1)
+        self.call("PostModelRequest",status="failed",error="connection reset")
+        self.assertEqual(self.row("turns")["reason"],"affinity_uncertain")
+        self.assertEqual(self.verdict(),21)
+
+    def test_changed_thread(self):
+        self.question()
+        self.call("PreModelRequest",thread_id="9"*36)
+        self.assertEqual(self.row("turns")["reason"],"affinity_uncertain")
+
     def test_manual(self):
         self.context("xhigh")
         self.question("【关键】【指纹】test")

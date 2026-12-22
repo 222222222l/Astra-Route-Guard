@@ -1,8 +1,9 @@
 """Install only our four reviewed user hook definitions using the Codex hooks/list inventory."""
-import hashlib, json, os, shutil, subprocess, sys, tempfile, time, tomllib
+import copy, re, hashlib, json, os, shutil, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
-import guard, managed
+import guard
 from v13 import desktop_guard as dg
+from v13.engine.codex_provider import binding
 
 HERE=Path(__file__).resolve().parent
 SOURCE=HERE/"v13/desktop_guard.py"
@@ -10,13 +11,13 @@ APP=guard.BASE/"desktop"
 USER=Path(os.getenv("CODEX_HOME") or Path.home()/".codex").resolve()
 
 
-def definitions(script):
+def definitions(script,exe_path=None,raw=None):
     # Windows cmd, absolute paths. Python is isolated from cwd and user packages.
-    exe=Path(sys.executable).resolve().as_posix()
+    exe=Path(exe_path or sys.executable).resolve().as_posix()
     path=script.resolve().as_posix()
     if any(x in exe+path for x in ' "%!&|<>^'):
         raise ValueError("Unexpected install path")
-    digest=hashlib.sha256(script.read_bytes()).hexdigest()
+    digest=hashlib.sha256(script.read_bytes() if raw is None else raw).hexdigest()
     code=f"import hashlib,sys;p=sys.argv[1];b=open(p,'rb').read();hashlib.sha256(b).hexdigest()=='{digest}' or sys.exit(2);exec(compile(b,p,'exec'),dict(__name__='__main__',__file__=p))"
     cmd=f'{exe} -I -S -B -X utf8 -c "{code}" {path}'
     return {name:[{"hooks":[dict(type="command",command=cmd,timeout=105 if name=="PreToolUse" else 6,
@@ -33,8 +34,12 @@ class Client:
         finally:
             if old is None: os.environ.pop("CODEX_HOME",None)
             else: os.environ["CODEX_HOME"]=old
-        self.rpc("initialize",{"clientInfo":{"name":"route_guard_setup","version":"1.4.0"}})
-        self.ch.send("initialized",{},False)
+        try:
+            self.rpc("initialize",{"clientInfo":{"name":"route_guard_setup","version":"1.5.0"}})
+            self.ch.send("initialized",{},False)
+        except BaseException:
+            self.ch.close()
+            raise
 
     def rpc(self,method,p):
         i=self.ch.send(method,p)
@@ -69,78 +74,170 @@ def inventory(client,home,defs):
     return ours
 
 
-def review(client,home,defs):
-    if json.loads((home/"hooks.json").read_text(encoding="utf-8"))!={"hooks":defs}:
-        raise ValueError("Unexpected definitions")
-    hooks=inventory(client,home,defs)
-    changes={h["key"]:{"trusted_hash":h["currentHash"]} for h in hooks if h["trustStatus"]!="trusted"}
-    if changes:
-        client.rpc("config/batchWrite",{"edits":[{"keyPath":"hooks.state","value":changes,"mergeStrategy":"upsert"}],
-                                        "reloadUserConfig":True})
-    return hooks
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
 
 
-def install(home,app,cli,cwd):
-    home.mkdir(parents=True,exist_ok=True)
-    app.mkdir(parents=True,exist_ok=True)
-    path=home/"hooks.json"
-    config=home/"config.toml"
-    if path.exists(): raise FileExistsError("Preserve existing hooks.json")
-    old=config.read_bytes() if config.exists() else b""
-    before=tomllib.loads(old.decode("utf-8-sig"))
-    if "hooks" in before: raise ValueError("Preserve existing inline hooks")
-    previous=app/"config.before-hooks.toml"
-    if home==USER:
-        # Store config backups under CODEX_HOME only.
-        previous=home/("config.toml.before-route-guard-"+time.strftime("%Y%m%d-%H%M%S")+".bak")
-    with previous.open("xb") as f: f.write(old)
-    script=app/"desktop_guard.py"
-    with script.open("xb") as f: f.write(SOURCE.read_bytes())
-    shutil.copytree(SOURCE.parent/"engine",app/"engine",ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    defs=definitions(script)
-    with path.open("x",encoding="utf-8") as f: json.dump({"hooks":defs},f,indent=2,ensure_ascii=False)
-    client=Client(cli,cwd,home)
-    try:
-        ours=review(client,home,defs)
-    finally:
-        client.close()
-    after=tomllib.loads(config.read_text(encoding="utf-8-sig"))
-    update=after.pop("hooks")
-    if before!=after or set(update["state"])!={h["key"] for h in ours}:
-        raise RuntimeError("Verify config changes")
-    receipt=dict(backup=str(previous),hooks_sha=hashlib.sha256(path.read_bytes()).hexdigest(),
-                 after_sha=hashlib.sha256(config.read_bytes()).hexdigest())
-    (app/"install.json").write_text(json.dumps(receipt),encoding="utf-8")
-    return check(home,app,cli,cwd)
+def replace(path,data):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+        f.write(data)
+    os.replace(f.name,path)
 
 
 def installed_script(app):
     meta=app/"install.json"
     name=json.loads(meta.read_bytes()).get("script") if meta.exists() else None
-    if name not in (None,"desktop_guard.py","desktop_guard_131.py"):
-        raise ValueError("Unknown script")
+    if name and not re.fullmatch(r"desktop_guard(?:_[a-f0-9]{16})?\.py",name):
+        raise ValueError("Unexpected install. Keep personal and company installs separate.")
     return app/(name or "desktop_guard.py")
+
+
+def merge(home,app,raw,defs):
+    """Append only, or replace our own handlers in place. Never trust adjacent entries."""
+    doc=json.loads(raw.decode("utf-8-sig")) if raw is not None else {"hooks":{}}
+    current=doc.setdefault("hooks",{})
+    meta=app/"install.json"
+    if (home/"hooks.route-guard.paused.json").exists():
+        raise ValueError("Existing installation paused")
+    if meta.exists():
+        record=json.loads(meta.read_bytes())
+        if record.get("version") not in (None,"1.5.0") or raw is None or digest(raw)!=record.get("hooks_sha"):
+            raise ValueError("Different installation or modified hooks. Kept intact.")
+        old=installed_script(app)
+        if record.get("version") is None:
+            # 1.4 shipped a dedicated hooks.json without a version field.
+            previous=current["PreToolUse"][0]["hooks"][0]["command"].split(" -I -S -B ",1)[0]
+            known={"9e4675b71adecb3f9c6ad77b09e9354ef3aaa3d2be98a5bc17961fb437ca67ff",
+                   "8e14294a92595aa39b70a3a4580fa453910079dbd7a8084917c5c12cf80898ae"}
+            if digest(old.read_bytes()) not in known or doc!={"hooks":definitions(old,previous)}:
+                raise ValueError("Unknown installation")
+            slots={name:0 for name in defs}
+        else:
+            if record["script_sha"]!=digest(old.read_bytes()):raise ValueError("Changed hook script")
+            slots=record["slots"]
+        for name in defs:
+            current[name][slots[name]]=defs[name][0]
+    else:
+        if any((app/n).exists() for n in ("desktop_guard.py","engine","turns.sqlite")):
+            raise ValueError("Missing prior install record")
+        if "CodexRouteGuard/desktop/" in json.dumps(doc).replace("\\","/"):
+            raise ValueError("Existing untracked Route Guard")
+        slots={}
+        for name in defs:
+            handlers=current.setdefault(name,[])
+            slots[name]=len(handlers)
+            handlers.extend(defs[name])
+    return json.dumps(doc,ensure_ascii=False,indent=2).encode(),slots
+
+
+def install(home,app,cli,cwd):
+    home.mkdir(parents=True,exist_ok=True)
+    app.mkdir(parents=True,exist_ok=True)
+    path,config,meta=home/"hooks.json",home/"config.toml",app/"install.json"
+    if any(p.is_symlink() for p in (path,config,meta,app)):raise ValueError("Unexpected symlink")
+    read=lambda p:p.read_bytes() if p.exists() else None
+    old,old_cfg,old_meta=map(read,(path,config,meta))
+    before=tomllib.loads((old_cfg or b"").decode("utf-8-sig"))
+    if before.get("features",{}).get("hooks") is False:
+        raise ValueError("Codex hooks are disabled in this profile.")
+    if set(before.get("hooks",{}))-{"state"}:
+        raise ValueError("Inline hooks found. Kept intact.")
+    pin,source=binding(home)
+    eng="engine_"+dg.ENGINE_DIGEST[:16]
+    src=SOURCE.read_bytes().replace(b'PROVIDER_PIN = ""',b'PROVIDER_PIN = "'+pin.encode()+b'"')
+    src=src.replace(b'ENGINE_DIR = "engine"',b'ENGINE_DIR = "'+eng.encode()+b'"')
+    script=app/("desktop_guard_"+digest(src)[:16]+".py")
+    defs=definitions(script,raw=src)
+    new,slots=merge(home,app,old,defs)
+    if script.exists():
+        if script.is_symlink() or script.read_bytes()!=src:raise ValueError("Changed script")
+    else:
+        with script.open("xb") as f:f.write(src)
+    if not (app/eng).exists():
+        shutil.copytree(SOURCE.parent/"engine",app/eng,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
+    if (app/eng).is_symlink():raise ValueError("Engine symlink")
+    import runpy
+    answers=json.loads((HERE/"fixtures"/"gpt-6.3-astra.json").read_bytes())
+    # No credentials and no audio context during installation.
+    test=runpy.run_path(str(script))["engine"](answers)
+    if test.get("prediction")!=dg.TARGET:
+        raise RuntimeError("Offline scorer failed. Check Python dependencies.")
+    expected=copy.deepcopy(before)
+    if (old,old_cfg,old_meta)!=tuple(map(read,(path,config,meta))):raise RuntimeError("Concurrent edit")
+    replace(path,new)
+    try:
+        client=Client(cli,cwd,home)
+        try:
+            hooks=inventory(client,home,defs)
+            changes={}
+            state=expected.setdefault("hooks",{}).setdefault("state",{})
+            for h in hooks:
+                state.setdefault(h["key"],{})["trusted_hash"]=h["currentHash"]
+                if h["trustStatus"]!="trusted":changes[h["key"]]={"trusted_hash":h["currentHash"]}
+            if read(path)!=new or read(config)!=old_cfg or script.read_bytes()!=src:
+                raise RuntimeError("Concurrent edit")
+            if changes:
+                client.rpc("config/batchWrite",{"edits":[{"keyPath":"hooks.state","value":changes,
+                           "mergeStrategy":"upsert"}],"reloadUserConfig":True})
+        finally:
+            client.close()
+        if tomllib.loads(config.read_text(encoding="utf-8-sig"))!=expected or read(path)!=new:
+            raise RuntimeError("Unexpected config change")
+        receipt=dict(version="1.5.0",script=script.name,script_sha=digest(src),slots=slots,
+                     hooks_sha=digest(new),binding=pin,source=source)
+        replace(meta,json.dumps(receipt).encode())
+        check(home,app,cli,cwd)
+    except BaseException:
+        if read(path)==new:
+            if old is None:path.unlink()
+            else:replace(path,old)
+        if read(meta)!=old_meta:
+            if old_meta is None:meta.unlink(missing_ok=True)
+            else:replace(meta,old_meta)
+        if read(config)!=old_cfg and tomllib.loads((read(config) or b"").decode("utf-8-sig"))==expected:
+            if old_cfg is None:config.unlink(missing_ok=True)
+            else:replace(config,old_cfg)
+        raise
+
 
 def check(home,app,cli,cwd):
     client=Client(cli,cwd,home)
     try:
         hooks=inventory(client,home,definitions(installed_script(app)))
         print("HOOKS",[(h["eventName"],h["trustStatus"]) for h in hooks])
-        if not all(h["trustStatus"]=="trusted" for h in hooks): raise RuntimeError("Review required")
+        if not all(h["trustStatus"]=="trusted" for h in hooks):raise RuntimeError("Review required")
+        record=json.loads((app/"install.json").read_bytes())
+        pin,source=binding(home)
+        if record.get("binding")!=pin:raise ValueError("Provider has changed. Reinstall to rebind.")
+        print("Audio configuration:",source if pin else "unavailable ("+source+")")
     finally:
         client.close()
+
+
+def desktop_cli():
+    hint=os.getenv("CODEX_APP_RUNTIME_CLI_PATH")
+    if hint and Path(hint).is_absolute() and Path(hint).is_file():return Path(hint)
+    if os.name=="nt":
+        shell=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        code=("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+              "(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation")
+        root=subprocess.check_output([str(shell),"-NoProfile","-NonInteractive","-Command",code],
+                                     timeout=30).decode("utf-8-sig").strip()
+        if root and Path(root).is_absolute():return Path(root)/"app/resources/codex.exe"
+    raise SystemExit("Specify the full path to the Codex Desktop codex.exe as argument 2.")
 
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory(prefix="guard-setup-") as folder:
         cwd=Path(folder)
-        cli=Path(sys.argv[2] if len(sys.argv)>2 else os.getenv("CODEX_APP_RUNTIME_CLI_PATH") or managed.CLI)
-        if not cli.is_file(): raise SystemExit("Supply the absolute path of the installed codex.exe as argument 2.")
-        if sys.argv[1]=="fixture":
-            install(cwd/"home",cwd/"app",cli,cwd)
-        elif sys.argv[1]=="install":
-            install(USER,APP,cli,cwd)
-        elif sys.argv[1]=="check":
-            check(USER,APP,cli,cwd)
-        else:
-            raise ValueError("fixture, install or check")
+        cli=Path(sys.argv[2]) if len(sys.argv)>2 else desktop_cli()
+        if not cli.is_absolute() or not cli.is_file():raise SystemExit("Expected the full path to codex.exe.")
+        try:
+            if sys.argv[1]=="fixture":install(cwd/"home",cwd/"app",cli,cwd)
+            elif sys.argv[1]=="install":install(USER,APP,cli,cwd)
+            elif sys.argv[1]=="check":check(USER,APP,cli,cwd)
+            else:raise SystemExit("fixture, install or check")
+        except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
+            # Codex RPC errors may contain parts of configuration. Do not echo them.
+            print("Setup failed:",type(exc).__name__,"Check the provider, existing hooks and interpreter path.",file=sys.stderr)
+            sys.exit(2)

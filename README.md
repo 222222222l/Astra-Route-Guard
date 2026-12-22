@@ -1,8 +1,35 @@
-# Astra Route Guard
+# Astra Route Guard 1.5
 
-给 GPT-6.3 Astra 使用者的合成请求预检和 Codex 本地工具保护。公司使用 Sub2API 或其他兼容网关时，先从本页的 API 预检开始。无需个人 ChatGPT 登录。该程序只生成测试内容，不接收业务任务、项目文件或真实录音。
+**使用 Windows Codex 桌面端和公司 Sub2API 时，安装一次即可。** 日常直接在原来的聊天窗口提交工作。无需另开程序、执行预检、复制 API Key 或设置 `ASTRA_*`。默认只在 GPT-6.3 Astra + Persistent 的本地主回合自动做全套检查。
 
-## 1. 在公司电脑上运行
+## 桌面端快速安装
+
+1. 先确认公司允许使用本工具和用户级钩子。使用日常运行 Codex 的 Windows 用户，确保 Codex 已能通过公司网关正常工作。准备 Python 3.11 或更新版，已测试 3.12 和 Codex 桌面内核 0.179.0。
+2. 下载私有仓库的 ZIP 并完整解压，或更新本地仓库。双击 **`Install-Desktop.cmd`**。脚本会在用户目录建立独立 Python 环境，使用本机 pip 来源安装依赖，运行离线网关自检，查找桌面内置 codex.exe，登记并核对四个工具钩子的信任摘要。全程不需要个人 ChatGPT 登录。
+3. 安装结果应有四项 `trusted`。`Audio configuration` 可能为 `env`、`inline` 或 `api_file`，仅表示识别到了对应配置形式。`unavailable` 表示独立音频复核没有可安全使用的配置。安装不测试真实密钥，也不发起在线推理。
+4. 完全退出 Codex 后重新打开。选择 **GPT-6.3 Astra + Persistent**。在任意本地项目里直接提交需要使用工具的任务。首次可发送「只执行一次 Write-Output 'CHECK_OK' 并报告是否通过本轮保护，不修改项目」。需要正式证据时请参阅下方回合核验方法。
+
+### 实际走哪条连接
+
+- 答题与三条数字指纹由正在开发的那个 Codex 主回合交卷。钩子使用本地比较器，拦截未交卷的受支持工具。正式工作继续沿用该回合的客户端、模型提供商和会话提示。这四次交卷会增加时间和用量。**正常放行路径没有额外的预检客户端。**
+- 仅在首选为 6.2 Astra 或 6.2 Sol 时，独立发送一条合成音频复核。按安装时绑定的用户级 Responses 配置获取地址和认证方式，对照本次会话元数据。复用本次主会话的 `session-id`、`thread-id` 和 `prompt_cache_key`。不会复制开发任务正文、登录 Cookie 或个人会话令牌。即使音频被接受，仍按证据冲突拦截。
+- 交卷后若检测到请求失败、重试或线程标识不一致，按 `affinity_uncertain` 停止后续受支持工具。连通性异常也可能触发这条规则。另发新回合会重新检测。工具不会重放已执行的修改，不能追回已发出或未受钩子覆盖的请求。
+- [Sub2API 的会话调度代码](https://github.com/Wei-Shaw/sub2api/blob/main/backend/internal/service/openai_gateway_scheduling.go#L123-L152)说明了会话提示的来源。不同部署的入口代理、粘性缓存、账号失效、配额或内部故障转移都可能改变分配。若能联系管理员，请让入口保留这些字段，确认同一 API 密钥和组的会话粘性，并在关键操作中按会话对照脱敏后的上游账号标识。更严格的保证需要网关在原账号不可用时返回失败，禁止在内部静默切换。
+- 本机 0.179.0 在请求中把 `persistent` 编码成 `disabled`，见 [Codex 对应版本源码](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs#L34-L37)。本版独立音频请求也沿用该映射。其他版本未确认映射时，音频探测省略 Persistent 档位，正常任务的推理参数由 Codex 自己控制。这个字符串不能用来判定是否降级。
+
+### 支持的公司配置
+
+自动检查优先使用 Codex 主回合本身。只有独立音频复核需要从 `CODEX_HOME/config.toml` 解析所选的 `model_provider` 和 `model_providers.<id>.base_url`。支持内联 profile、`env_key` 所指的环境变量、已配置的 `experimental_bearer_token`，以及 `requires_openai_auth = true` 配合文件式 API Key 的 `auth.json` 中 `OPENAI_API_KEY`。对内置 openai 提供商支持用户明确设置的 `openai_base_url`。不要为了本工具把系统密钥链里的密钥导出为文件。
+
+安装记录仅绑定用户目录、提供商、网关地址和认证来源的摘要，不另存密钥。密钥可在原来源轮换。更换地址、提供商或认证来源后重新运行安装器。不会执行外部取密命令，不读取系统密钥链中的令牌，不使用个人 ChatGPT 登录回退。非回环明文 HTTP、地址重定向、独立 profile 文件、自定义鉴权头、项目级网关覆盖或无法匹配的会话，可能无法进行额外音频复核。此时 6.2 疑似结果仍拦截。环境变量需要对桌面进程可见。
+
+**覆盖范围**为使用同一个 CODEX_HOME 的本地 Codex 客户端，可能包含共用配置的 CLI。网页版、不同 Windows 用户、远程工作节点与子代理不会自动继承本轮结论。安装会保留其他 hooks.json 条目，拒绝覆盖无法确认来源的安装或不兼容的内联钩子。个人版与公司版不要安装到同一个 CODEX_HOME。默认安装路径中的 Windows 用户名不能含空格或命令行特殊字符。
+
+## 以下是可选的独立 API 预检
+
+日常桌面使用可跳过本节。独立 API 客户端仅发送合成内容，不会接管其他程序。它使用自己的环境变量，不能替已打开的 Codex 会话做认证。
+
+## 1. 独立运行 API 测试
 
 建议 Python 3.12。以下命令在 PowerShell 中执行。私有仓库需要已获授权的 GitHub 账号。先在公司允许的环境中安装依赖。
 
@@ -55,15 +82,15 @@ try {
 
 ### Sub2API 账号池
 
-[Sub2API 的调度代码](https://github.com/Wei-Shaw/sub2api/blob/main/backend/internal/service/openai_gateway_scheduling.go)会参考会话提示。此客户端复用同组的 `session_id` 请求头，Responses 还带相同的 `prompt_cache_key`。网关版本、反向代理是否保留含下划线的请求头、调度配置、额度、故障转移都会影响实际行为。
+[Sub2API 的调度代码](https://github.com/Wei-Shaw/sub2api/blob/main/backend/internal/service/openai_gateway_scheduling.go)会参考会话提示。独立命令行客户端复用同组的 `session_id` 请求头，Responses 还带相同的 `prompt_cache_key`。网关版本、反向代理是否保留含下划线的请求头、调度配置、额度、故障转移都会影响实际行为。
 
 要区分同一会话的波动与不同会话的差异，前者保持自己的 `ASTRA_SESSION_ID` 不变，后者为每个独立会话新建 UUID。固定网关、推理档位和协议，分别保留回执。若公司有授权的调度记录，可按时间和会话对照真实的账号切换与上游报错。不要根据指纹直接统计实际降级比例。
 
 预检只能决定是否启动下一个步骤。业务客户端需要自己使用相同的会话提示，并在收到非零结果时停止。预检不会接管其他程序正在进行的 HTTP 请求。关键变更仍需单独的回归测试和复核。
 
-## 3. 可选的 Windows 桌面保护
+## 3. 桌面端核验、维护与手动安装
 
-这项安装会在本机创建四个用户级钩子并登记它们的信任摘要，请先按公司要求审核源码并确认允许安装。适配环境为 Windows、Codex 核心 0.179.0、Python 3.12。保持仓库及虚拟环境位置稳定，解释器路径不要含空格或命令行特殊字符。已有 hooks.json 或内联钩子时安装会退出以避免覆盖。请勿在已有个人安装的同一 CODEX_HOME 上重复安装。
+一般直接用顶部的一键安装。无法自动发现桌面版的环境可以用下面的手动入口。使用已安装项目依赖的 Python，指定桌面核心的绝对路径。用该方式安装后需要保留对应的虚拟环境。`fixture` 只创建临时配置供离线检查，`install` 会安装或升级用户级钩子。`check` 只核对安装及信任。
 
 ```powershell
 $cli = 'C:\path\to\codex.exe'
@@ -72,7 +99,7 @@ $cli = 'C:\path\to\codex.exe'
 & $py -X utf8 -B hook_setup.py check $cli
 ```
 
-用真实的 Codex 核心可执行文件绝对路径替换示例。重新启动 Codex。桌面模型提供商和公司网关应由管理员或使用者另行配置，安装器不修改路由。若要执行条件音频检查，需要让桌面进程通过公司认可的方式获得上述专用网关环境变量。独立终端里的临时变量不一定会传给桌面应用。桌面音频复核为独立请求，无法保证与当前桌面调用使用同一账号。缺配置时不会访问个人登录，疑似 6.2 仍拦截。
+用实际路径替换示例。安装器不会更改 Codex 模型选择、网关地址或推理档位。安装完成后完全退出再重新启动桌面端。音频复核与主回合的关系见顶部说明。
 
 | 选择 | 行为 |
 | --- | --- |
@@ -82,7 +109,9 @@ $cli = 'C:\path\to\codex.exe'
 
 在要验收的聊天中让 Codex 单独运行 `python -X utf8 -B <仓库绝对路径>\verify_turn.py --require-persistent --save`。只把本轮 `scope=live`、`code=0`、`trigger=persistent`、`n=3`、`verdict=consistent` 当作已完成自动工具检查的证据。普通 xhigh 回合的 22 表示仅监测，20 表示没有记录。历史结果不能放行新回合。纯文字回答、未覆盖的工具、子代理与后续请求均不能由首次检测担保。[官方 Hooks 限制](https://learn.chatgpt.com/docs/hooks)说明请求钩子只提供诊断，工具钩子只能拒绝受支持的调用。
 
-已安装的用户钩子在 `%LOCALAPPDATA%\CodexRouteGuard\desktop` 保存回合摘要和未完成的数字样本。收齐后删除临时数字，长时间未完成的样本在超过一天后的下一次提交清理，超过 14 天的记录也在提交时清理。Codex 本身仍可能保留工具记录。可在设置的 Hooks 页面逐项停用，或用 `hook_switch.py pause` 和 `hook_switch.py resume` 切换本工具专用的原始配置。
+已安装的用户钩子在 `%LOCALAPPDATA%\CodexRouteGuard\desktop` 保存回合摘要和未完成的数字样本。收齐后删除临时数字，长时间未完成的样本在超过一天后的下一次提交清理，超过 14 天的记录也在提交时清理。Codex 本身仍可能保留工具记录。可在设置的 Hooks 页面逐项停用，或用 `hook_switch.py pause` 和 `hook_switch.py resume` 切换本工具专用的原始配置。若用户还安装了其他钩子，请在 Codex 设置中只切换本工具的四项。
+
+回执中的 `pool_account_identity=unknown` 表示客户端没有账号池分配证明。不得把首选型号、会话标识一致或没有重试当作后台账号身份的证明。
 
 ## 4. 开发、复测与来源
 
@@ -91,7 +120,7 @@ $cli = 'C:\path\to\codex.exe'
 & $py -X utf8 -B desktop_fixture.py $cli
 ```
 
-第二条使用本地模拟服务和临时 CODEX_HOME，需要 Windows 与匹配版本的 Codex 核心。仓库保留了原版个人 CLI 工具 `guard.py`、`managed.py` 和菜单，个人 CLI 需要独立安装与 ChatGPT 登录。公司 API 预检和仓库版桌面音频复核均不调用这些个人 CLI 入口。
+第二条包含两组 Sub2API 模拟网关测试，比较工作请求和探测请求的三个会话字段、凭据及推理参数。样本均来自公开留出集。该测试使用本地模拟服务和临时 CODEX_HOME，需要 Windows 与匹配版本的 Codex 核心。仓库保留了原版个人 CLI 工具 `guard.py`、`managed.py` 和菜单，个人 CLI 需要独立安装与 ChatGPT 登录。公司 API 预检和仓库版桌面音频复核均不调用这些个人 CLI 入口。
 
 - [Dubias](https://github.com/Ikaleio/dubias) 的 Python SDK 0.4.0 和 lmfpd-data 0.0.1797940686959 随仓库提供，授权见 [MIT 许可](LICENSE-Dubias.txt)。评分从本地 `v13/engine/offline` 读取，不请求指纹网站。[排名方法](https://lm.ikale.io/docs/principles/ranking/)和[数据说明](https://lm.ikale.io/docs/reference/data/)解释了置信度和留出集。
 - `fixtures/` 只有公开留出集里标注为 6.2 Astra 和 6.3 Astra 的 xhigh、group-2、repeat 2 数字序列及要求数量。用于测试程序控制流程，不能据此估算公司网关准确率。

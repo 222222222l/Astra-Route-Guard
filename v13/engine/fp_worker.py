@@ -8,12 +8,6 @@ sys.path[:0]=[str(ROOT),str(ROOT/"sdk")]
 os.environ["OPENBLAS_NUM_THREADS"]="1"
 
 
-def audio_probe():
-    from gateway import Gateway
-    with Gateway(timeout=45) as api:
-        return api.audio()
-
-
 def score(samples):
     import lmfpd
     if len(samples)!=3 or len({tuple(s["text"].split()) for s in samples})!=3:
@@ -25,7 +19,7 @@ def score(samples):
     return result["prediction"],result["probability"]
 
 
-def evaluate(samples,probe=audio_probe):
+def evaluate(samples,probe=lambda:"unverified_provider"):
     pred,confidence=score(samples)
     out={"prediction":pred,"confidence":confidence,"audio":"not_triggered","verdict":"uncertain"}
     if pred in ("gpt-6.2-astra","gpt-6.2-sol"):
@@ -43,7 +37,9 @@ def evaluate(samples,probe=audio_probe):
 
 if __name__=="__main__":
     try:
-        result=evaluate(json.load(sys.stdin))
+        import codex_provider
+        data=json.load(sys.stdin)
+        result=evaluate(data["samples"],lambda:codex_provider.audio(data["context"]))
     except Exception:
         result={"prediction":None,"confidence":None,"audio":"not_triggered","verdict":"unscorable"}
     print(json.dumps(result))
