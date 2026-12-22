@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+v13/engine/** -text
+*.bin binary
