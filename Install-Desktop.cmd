@@ -6,7 +6,7 @@ set "RG_ENV=%LOCALAPPDATA%\CodexRouteGuard\company-venv"
 set "RG_PY=%RG_ENV%\Scripts\python.exe"
 set "PYTHONPATH="
 set "PYTHONHOME="
-echo Astra Route Guard 1.8.0 ^| Windows Codex Desktop
+echo Astra Route Guard 1.8.1 ^| Windows Codex Desktop
 echo 本次将为当前 Windows 用户安装或更新七个受信任的 Codex 钩子。
 echo 请先确认公司允许使用本工具。安装不需要粘贴 API Key。
 echo 若要取消，请关闭窗口。继续安装请按任意键。

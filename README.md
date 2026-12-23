@@ -1,6 +1,13 @@
-# Astra Route Guard 1.8.0
+# Astra Route Guard 1.8.1
 
 **使用 Windows Codex 桌面端和公司 Sub2API 时，安装一次即可。** 日常直接在原来的聊天窗口提交工作。无需另开程序、执行预检、复制 API Key 或设置 `ASTRA_*`。默认只在 GPT-6.3 Astra + Persistent 的本地主回合自动执行合成音频预检。
+
+## 公司版 1.8.1 兼容性修复
+
+- 升级时完全退出公司电脑上的 Codex，下载最新私有仓库后运行 `Install-Desktop.cmd`。可从 1.8.0 原位升级。个人版保留 1.8.0 和原来的本地 CLI 通道。
+- 公司桌面版和独立 Responses 预检已改用 [Responses 的内联音频格式](https://developers.openai.com/api/docs/guides/audio-understanding#send-a-recording-inline)，在 `input_audio` 项的 `audio_url` 字段传递 WAV 数据 URL。独立 [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 模式仍使用嵌套的 `input_audio.data` 和 `format`。没有自动切换协议、改换账号或增加请求次数。
+- 旧版沿用了 Chat Completions 格式，严格的 Responses 网关可能返回缺少 `audio_url` 的 HTTP 400。新版将可识别的音频字段错误标为 `audio_format_error`，保持拦截。此时应检查接口和协议转换。单凭这一错误无法判定改派。
+- 本地回环核对了两个 Codex 版本与公司版的合成音频字段和 WAV 原始字节。能核实客户端发送的内容，无法直接观测公司网关最终转发的内容。默认保护和指纹选项未变。
 
 ## 桌面端快速安装
 
@@ -9,7 +16,7 @@
 3. 安装结果应有七项 `trusted`。`Audio configuration` 可能为 `env`、`inline` 或 `api_file`，仅表示识别到了对应配置形式。`unavailable` 表示独立音频复核没有可安全使用的配置，受保护回合将停止。安装不测试真实密钥，也不发起在线推理。
 4. 完全退出 Codex 后重新打开。选择 **GPT-6.3 Astra + Persistent**。在任意本地项目里直接提交需要使用工具的任务。首次可发送「只执行一次 Write-Output 'CHECK_OK' 并报告是否通过本轮保护，不修改项目」。需要正式证据时请参阅下方回合核验方法。
 
-从 1.7.0 或支持的早期版本升级时，完全退出 Codex，再执行同一安装器。安装器保留其他钩子、模型和推理设置，只登记本工具的信任摘要。安装记录位于 %LOCALAPPDATA%\CodexRouteGuard\desktop\install.json。
+从 1.8.0、1.7.0 或支持的早期版本升级时，完全退出 Codex，再执行同一安装器。安装器保留其他钩子、模型和推理设置，只登记本工具的信任摘要。安装记录位于 %LOCALAPPDATA%\CodexRouteGuard\desktop\install.json。
 
 ## 哪些任务会发音频
 
@@ -25,7 +32,7 @@
 
 ### 为什么不能用音频证明模型身份
 
-官方规格中，[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)接受音频，[GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra)不支持。整个 GPT 产品线另有支持音频的型号，例如 [GPT-Audio](https://developers.openai.com/api/docs/models/gpt-audio)。[产品说明](https://help.openai.com/en/articles/6825453-chatgpt-release-notes)也说明了音频功能的开放范围会随客户端和账号变化。
+官方规格中，[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)接受音频，[GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra)不支持。[官方说明](https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits)把目前 Responses API 的音频理解支持限定在 6.3 Astra。其他接口也有支持音频的型号，例如 [GPT-Audio](https://developers.openai.com/api/docs/models/gpt-audio)。[产品说明](https://help.openai.com/en/articles/6825453-chatgpt-release-notes)也说明了音频功能的开放范围会随客户端和账号变化。
 
 一次通过只表明本次路径对携带音频的请求返回了预期结果。网关可能剥离音频后仅按文字回显，也可能把音频和后续文本分流。即使确实处理了音频，也无法为后续任务逐请求担保。拒绝、超时、格式或权限问题也不能单独用来判定降为 6.2。指纹反映当前回合的样本相似度，可能误判。两种方法都不能证明推理预算、账号连续性或开发质量。
 

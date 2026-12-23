@@ -2,11 +2,13 @@
 Use --compact-only for the mid-turn desktop hook/recovery smoke test.
 Use --network-only for two interrupted SSE responses before any compact.
 """
+import base64
 import http.server, json, os, sqlite3, tempfile, threading, time, sys
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 import managed, hook_setup
+from guard import tone
 from v13 import desktop_guard as dg
 
 PERSONAL=(Path(dg.__file__).parent/"engine/managed.py").is_file()
@@ -22,13 +24,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         s=self.server
         obj=json.loads(data)
-        audio=any(isinstance(item,dict) and item.get("type")=="input_audio"
-                  for msg in obj.get("input",[]) if isinstance(msg,dict)
-                  for item in msg.get("content",[]) if isinstance(msg.get("content"),list))
+        clips=[part for msg in obj.get("input",[]) if isinstance(msg,dict) and isinstance(msg.get("content"),list)
+               for part in msg["content"] if isinstance(part,dict) and part.get("type")=="input_audio"]
+        audio=bool(clips)
         s.captures.append((self.headers.get("session-id"),self.headers.get("thread-id"),
                     obj.get("prompt_cache_key"),self.headers.get("Authorization")=="Bearer synthetic-fixture",
                     audio,obj.get("reasoning",{}).get("effort")))
         if audio:
+            expected="data:audio/wav;base64,"+base64.b64encode(tone()).decode("ascii")
+            if clips!=[{"type":"input_audio","audio_url":expected}]:
+                self.send_error(400,"Invalid type or missing required parameter: audio_url")
+                return
             if s.mode=="reject":
                 self.send_error(400,"Audio input is not supported by this model")
                 return

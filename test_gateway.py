@@ -81,6 +81,34 @@ class ProbeTest(unittest.TestCase):
         self.assertNotIn("qa",report)
         self.assertEqual(json.loads(self.calls[0].content)["input"][0]["content"][1]["type"],"input_audio")
 
+    def test_responses_inline_wav_matches_native_codex(self):
+        self.reject=None
+        result=g.probe(httpx.MockTransport(self.respond))
+        self.assertEqual(result["code"],0)
+        body=json.loads(self.calls[0].content)
+        audio=body["input"][0]["content"][1]
+        self.assertEqual(set(audio),{"type","audio_url"})
+        self.assertEqual(audio["type"],"input_audio")
+        prefix,data=audio["audio_url"].split(",",1)
+        self.assertEqual(prefix,"data:audio/wav;base64")
+        self.assertEqual(base64.b64decode(data,validate=True),g.guard.tone())
+
+    def test_chat_keeps_nested_wav(self):
+        os.environ["ASTRA_API"]="chat"
+        self.reject=None
+        result=g.probe(httpx.MockTransport(self.respond))
+        self.assertEqual(result["code"],0)
+        audio=json.loads(self.calls[0].content)["messages"][0]["content"][1]
+        self.assertEqual(set(audio),{"type","input_audio"})
+        self.assertEqual(audio["type"],"input_audio")
+        self.assertEqual(audio["input_audio"]["format"],"wav")
+        self.assertEqual(base64.b64decode(audio["input_audio"]["data"],validate=True),g.guard.tone())
+
+    def test_audio_schema_errors_are_not_model_rejections(self):
+        report=self.run_probe(g.MODEL,reject="Missing required parameter: 'input[0].content[1].audio_url'.")
+        self.assertEqual((report["code"],report["calls"],report["reason"]),(2,1,"audio_format_error"))
+        self.assertEqual(report["verdict"],"unverified")
+
     def test_responses(self):
         report=self.run_probe(g.MODEL)
         self.assertEqual((report["code"],report["calls"],report.get("prediction")),(0,4,g.MODEL),report)
@@ -98,8 +126,7 @@ class ProbeTest(unittest.TestCase):
     def test_conflict(self):
         report=self.run_probe(g.SECOND)
         self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,4,"conflicting"),report)
-        wav=json.loads(self.calls[0].content)["input"][0]["content"][1]["input_audio"]
-        self.assertEqual(base64.b64decode(wav["data"])[:4],b"RIFF")
+        self.assertEqual(sum(b'"input_audio"' in req.content for req in self.calls),1)
 
     def test_sol(self):
         with patch.object(fp_worker,"score",return_value=("gpt-6.2-sol",.85)):

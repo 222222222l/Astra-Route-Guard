@@ -60,7 +60,7 @@ def mismatch(thread,turn,start):
 
 PROVIDER_PIN = ""
 ENGINE_DIR = "engine"
-ENGINE_DIGEST = "ce4e8210cc2a3a94c4e36c87ef0a923fe3fd2e57e762de428b91b5fe2772bc95"
+ENGINE_DIGEST = "5e5ce325aa58fc580cb98abb75b7a2f9a81d74c1454b19725997684fe8260e07"
 
 
 def context_lines(f,tid):

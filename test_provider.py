@@ -1,4 +1,5 @@
 """Only loopback or in-memory traffic with artificial settings."""
+import base64
 import json
 import os
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import httpx
 from v13.engine import codex_provider as provider
 from v13.engine import fp_worker
+from v13.engine import synthetic
 import hook_setup as setup
 
 
@@ -51,6 +53,17 @@ wire_api="responses"
 
     def audio(self):
         return provider.audio(self.context,transport=httpx.MockTransport(self.reply))
+
+    def test_desktop_strict_responses_format(self):
+        def strict(request):
+            msg=json.loads(request.content)["input"][0]["content"]
+            expected="data:audio/wav;base64,"+base64.b64encode(synthetic.tone()).decode("ascii")
+            if len(msg)!=2 or msg[1]!={"type":"input_audio","audio_url":expected}:
+                return httpx.Response(400,json={"error":{"message":"Missing required parameter: audio_url"}})
+            return self.reply(request)
+        status=provider.audio(self.context,transport=httpx.MockTransport(strict))
+        self.assertEqual(status,"accepted")
+        self.assertEqual(len(self.calls),1)
 
     def test_matching_environment(self):
         self.assertEqual(self.audio(),"accepted")

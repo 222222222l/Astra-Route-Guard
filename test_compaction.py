@@ -323,7 +323,7 @@ class Migration(unittest.TestCase):
             for name in ("PostCompact","Stop"):
                 self.assertEqual(slots[name],1)
                 self.assertEqual(json.loads(new)["hooks"][name],[extra]+existing[name])
-            for version in ("1.6.0","1.6.1","1.7.0",hook_setup.VERSION):
+            for version in ("1.6.0","1.6.1","1.7.0","1.8.0",hook_setup.VERSION):
                 with self.subTest(version=version):
                     previous=json.loads(new)
                     prior=slots.copy()

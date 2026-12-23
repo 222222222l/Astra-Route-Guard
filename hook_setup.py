@@ -5,7 +5,7 @@ import guard
 from v13 import desktop_guard as dg
 from v13.engine.codex_provider import binding
 
-VERSION="1.8.0"
+VERSION="1.8.1"
 HERE=Path(__file__).resolve().parent
 SOURCE=HERE/"v13/desktop_guard.py"
 APP=guard.BASE/"desktop"
@@ -102,7 +102,7 @@ def merge(home,app,raw,defs):
         raise ValueError("Existing installation paused")
     if meta.exists():
         record=json.loads(meta.read_bytes())
-        if record.get("source")=="personal" or record.get("version") not in (None,"1.5.0","1.6.0","1.6.1","1.7.0",VERSION) or raw is None or digest(raw)!=record.get("hooks_sha"):
+        if record.get("source")=="personal" or record.get("version") not in (None,"1.5.0","1.6.0","1.6.1","1.7.0","1.8.0",VERSION) or raw is None or digest(raw)!=record.get("hooks_sha"):
             raise ValueError("Different installation or modified hooks. Kept intact.")
         old=installed_script(app)
         if record.get("version") is None:
@@ -121,7 +121,7 @@ def merge(home,app,raw,defs):
             if record["script_sha"]!=digest(old.read_bytes()):raise ValueError("Changed hook script")
             slots=record["slots"]
         expected=set(defs)
-        if record.get("version") not in ("1.7.0",VERSION):
+        if record.get("version") not in ("1.7.0","1.8.0",VERSION):
             expected.discard("SubagentStop")
         if record.get("version") in (None,"1.5.0"):
             expected-= {"PostCompact","Stop"}

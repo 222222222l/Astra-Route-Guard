@@ -56,6 +56,10 @@ def api_error(data,audio,status=0):
     if any(t in s for t in ("model/rerouted","model rerouted","server reported model")):raise Stop("reported_mismatch")
     if any(t in s for t in ("quota","policy","permission","safety","unauthorized","rate limit","rate_limit","verification")):
         raise Stop("access_or_limit")
+    if audio and any(field in s for field in ("audio_url","input_audio")) and any(
+        detail in s for detail in ("missing required parameter","unknown field","unknown parameter",
+                                   "invalid type","missing_required_parameter","unknown_parameter")):
+        raise Stop("audio_format_error")
     if status in (408,502,503,504):raise Stop("transport_failure")
     if status>=500:raise Stop("gateway_error")
     raise Stop("api_error")
@@ -146,8 +150,12 @@ class Gateway:
         responses=self.api=="responses"
         content=[{"type":"input_text" if responses else "text","text":prompt}]
         if audio:
-            content.append({"type":"input_audio","input_audio":{
-                "data":base64.b64encode(guard.tone()).decode("ascii"),"format":"wav"}})
+            data=base64.b64encode(guard.tone()).decode("ascii")
+            # Responses uses a data URL. Only Chat Completions nests data and format.
+            if responses:
+                content.append({"type":"input_audio","audio_url":"data:audio/wav;base64,"+data})
+            else:
+                content.append({"type":"input_audio","input_audio":{"data":data,"format":"wav"}})
         body={"model":MODEL,"stream":responses,"store":False,
               "input" if responses else "messages":[{"role":"user","content":content}]}
         if responses:body["prompt_cache_key"]=self.session
