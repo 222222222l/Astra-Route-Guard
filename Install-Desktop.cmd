@@ -6,7 +6,7 @@ set "RG_ENV=%LOCALAPPDATA%\CodexRouteGuard\company-venv"
 set "RG_PY=%RG_ENV%\Scripts\python.exe"
 set "PYTHONPATH="
 set "PYTHONHOME="
-echo Astra Route Guard 1.7.0 ^| Windows Codex Desktop
+echo Astra Route Guard 1.8.0 ^| Windows Codex Desktop
 echo 本次将为当前 Windows 用户安装或更新七个受信任的 Codex 钩子。
 echo 请先确认公司允许使用本工具。安装不需要粘贴 API Key。
 echo 若要取消，请关闭窗口。继续安装请按任意键。
@@ -28,7 +28,7 @@ if errorlevel 1 goto failed
 if errorlevel 1 goto failed
 "%RG_PY%" -X utf8 -B hook_setup.py install
 if errorlevel 1 goto failed
-echo 安装完成。检查上方 Audio configuration。若提示 unavailable，音频复核不可用。
+echo 安装完成。检查上方 Audio configuration。若提示 unavailable，受保护回合将停止，请先核对公司网关配置。
 echo 请完全退出 Codex 再打开。选择 GPT-6.3 Astra 和 Persistent 后直接提交任务。
 popd
 pause

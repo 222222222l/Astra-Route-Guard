@@ -1,56 +1,63 @@
-"""Build a personal 1.7 upgrade from the reviewed personal 1.6 source.
-
-No install, login, inference, trust edits or access to the user's Codex profile.
-The company installer never imports or runs this utility.
+"""Prepare a 1.8 overlay from a reviewed personal 1.7 installation.
+No credentials, trust changes or inference. Never imported by the company installer.
 """
 import argparse
 import hashlib
+import shutil
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-INSTALLER_160 = "a46fc6c783393e8a82c3852adf598996f69ca3180bc2f828e265e2a446367ad4"
-ENGINE = "03674b03c692e2f66b4c7075f912d5dce6d9a33d396526c4b96bb14482957463"
+HERE=Path(__file__).resolve().parent
+INSTALLER="54beeb38976066cc71293ec759e80002c36cb4a21ecc3666a5f2ca4f71211a13"
+ENGINE="03674b03c692e2f66b4c7075f912d5dce6d9a33d396526c4b96bb14482957463"
 
 
-def build(source, out):
-    original = (source/"hook_setup.py").read_bytes()
-    if hashlib.sha256(original).hexdigest() != INSTALLER_160:
-        raise ValueError("Expected the original personal 1.6.0 installer")
-    installer = original.decode("utf-8")
-    replacements = [
-        ('"1.3.2","1.6.0"', '"1.3.2","1.6.0","1.7.0"'),
-        ('if record.get("version")!="1.6.0":', 'if record.get("version")!="1.7.0":\n            expected.discard("SubagentStop")\n        if record.get("version")=="1.3.2":'),
-        ('if k not in ("PostCompact","Stop")','if k not in ("PostCompact","Stop","SubagentStop")'),
-        ('"version":"1.6.0"', '"version":"1.7.0"'),
-        ('version="1.6.0"', 'version="1.7.0"'),
-        ('105 if name=="PreToolUse" else 6','{"PreToolUse":105,"Stop":60,"SubagentStop":60}.get(name,6)'),
-        ('before-160-', 'before-170-'),
-        ('upstream=UPSTREAM', 'personal_base=UPSTREAM,core_sha=digest(SOURCE.read_bytes())'),
+def digest(folder):
+    h=hashlib.sha256()
+    for path in sorted(folder.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            h.update(path.relative_to(folder).as_posix().encode()+b'\0'+hashlib.sha256(path.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def build(source,out):
+    raw=(source/"hook_setup.py").read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=INSTALLER or digest(source/"v16/engine")!=ENGINE:
+        raise ValueError("Expected personal 1.7.0 sources")
+    installer=raw.decode("utf8")
+    edits=[
+        ('"1.3.2","1.6.0","1.7.0"', '"1.3.2","1.6.0","1.7.0","1.8.0"'),
+        ('if record.get("version")!="1.7.0":','if record.get("version") not in ("1.7.0","1.8.0"):'),
+        ('"version":"1.7.0"', '"version":"1.8.0"'),
+        ('version="1.7.0"', 'version="1.8.0"'),
+        ('{"PreToolUse":105,','{"UserPromptSubmit":185,"PreToolUse":240,'),
+        ('            if (old.name!=', '            prior["PreToolUse"][0]["hooks"][0]["timeout"]=105\n            prior["UserPromptSubmit"][0]["hooks"][0]["timeout"]=6\n            if (old.name!='),
+        ('before-170-', 'before-180-'),
     ]
-    for old,new in replacements:
+    for old,new in edits:
         if installer.count(old)!=1:
             raise ValueError("Unexpected installer structure")
         installer=installer.replace(old,new)
-    guard=(HERE/"v13/desktop_guard.py").read_text(encoding="utf8")
-    line, = [x for x in guard.splitlines() if x.startswith("ENGINE_DIGEST = ")]
-    guard=guard.replace(line,f'ENGINE_DIGEST = "{ENGINE}"')
     out.mkdir(parents=True,exist_ok=False)
-    (out/"v16").mkdir()
-    (out/"v16/desktop_guard.py").write_text(guard,encoding="utf8",newline="\n")
-    (out/"hook_setup.py").write_text(installer,encoding="utf8",newline="\n")
-    for name in ("verify_turn.py","test_network.py","test_hybrid.py","desktop_fixture.py"):
-        code=(HERE/name).read_text(encoding="utf8").replace("from v13","from v16")
-        (out/name).write_text(code,encoding="utf8",newline="\n")
-    # Keep the personal installer migration tests specific to that profile.
+    def write(name,text):
+        (out/name).write_text(text,encoding="utf8",newline="\n")
+    write("hook_setup.py",installer)
+    engine=out/"v16/engine"
+    shutil.copytree(source/"v16/engine",engine,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
+    shutil.copyfile(HERE/"personal_worker.py",engine/"fp_worker.py")
+    guard=(HERE/"v13/desktop_guard.py").read_text(encoding="utf8")
+    line,=[x for x in guard.splitlines() if x.startswith("ENGINE_DIGEST = ")]
+    write("v16/desktop_guard.py",guard.replace(line,f'ENGINE_DIGEST = "{digest(engine)}"'))
+    for name in ("verify_turn.py","test_network.py","test_hybrid.py","test_desktop.py","test_audio.py",
+                 "test_verify_turn.py","desktop_fixture.py"):
+        write(name,(HERE/name).read_text(encoding="utf8").replace("from v13","from v16"))
     tests=(HERE/"test_compaction.py").read_text(encoding="utf8").split("class Migration(")[0]
     tail=(source/"test_compaction.py").read_text(encoding="utf8").split("class Migration(")[1]
-    tail=tail.replace("len(slots),6","len(slots),7").replace('record("1.6.0",','record("1.7.0",')
-    (out/"test_compaction.py").write_text(tests.replace("from v13","from v16")+"class Migration("+tail,
-                                            encoding="utf8",newline="\n")
+    tail=tail.replace('record("1.7.0",slots,new)','record("1.8.0",slots,new)')
+    write("test_compaction.py",tests.replace("from v13","from v16")+"class Migration("+tail)
 
 
 if __name__=="__main__":
-    parser=argparse.ArgumentParser(description="Prepare only the changed files for an existing personal 1.6 installation.")
+    parser=argparse.ArgumentParser(description="Prepare the changed files for a personal 1.7 installation.")
     parser.add_argument("personal_source",type=Path)
     parser.add_argument("new_directory",type=Path)
     args=parser.parse_args()

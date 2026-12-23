@@ -1,4 +1,4 @@
-"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.7.
+"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.8.
 No RPCs or additional inference. Never submits a test answer or edits the hook DB.
 """
 import argparse
@@ -95,33 +95,43 @@ def read_network(db,k):
     return dict(row) if row else None
 
 
-def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None):
+def read_audio(db,k):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_checks'").fetchone():
+        return None
+    row=db.execute("""SELECT trigger,needs_fp,revision,status,stage,attempts,total,checked
+                      FROM audio_checks WHERE key=?""",(k,)).fetchone()
+    return dict(row) if row else None
+
+
+def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None,audio=None):
     if not r: return 20,"无本轮记录，未证实受保护"
     if r["reason"]:return 21,"本轮记录了熔断，停止操作并核查现场"
     if not r["critical"]:return 22,"仅普通监测，未进入关键模式"
     if info.get("model")!=TARGET:return 23,"模型配置未核实或与目标不符"
-    if (expect_fp or require_auto or info.get('effort')=="persistent") and not fp:
-        return 27,"要求指纹检查，但没有本轮指纹记录"
-    if require_auto and (info.get("effort")!="persistent" or fp["trigger"]!="persistent"):
+    if not audio:
+        return 24,"没有本轮音频回执，旧版记录不能用于新版放行"
+    if require_auto and (info.get("effort")!="persistent" or audio["trigger"]!="persistent"):
         return 29,"没有证实由本轮 Persistent 自动触发"
-    if fp and (fp["verdict"]!="consistent" or fp["prediction"]!=TARGET or fp["n"]!=3):
+    if (expect_fp or audio["needs_fp"]) and not fp:
+        return 27,"要求指纹检查，但没有本轮指纹记录"
+    if fp and (not audio["needs_fp"] or fp["verdict"]!="consistent" or fp["prediction"]!=TARGET or fp["n"]!=3):
         return 28,"指纹检查进行中或未通过，停止关键操作"
-    errors=(fp["errors"] if fp else 0)+r["misses"]
-    required=5 if fp else 2
+    if (audio["status"]!="accepted" or not audio["checked"] or not 1<=audio["attempts"]<=2
+            or audio["stage"] not in ("UserPromptSubmit","PreToolUse")
+            or audio["revision"]!=(seg["revision"] if seg else 0)):
+        return 24,"当前阶段的音频请求未通过或已失效"
     requests,tools,blocks=r["requests"],r["tool_checks"],r["blocks"]
-    expected_blocks=errors
     if seg:
         requests-=seg["start_requests"]
         tools-=seg["start_tools"]
         blocks-=seg["start_blocks"]
-        expected_blocks=seg["prompts"]
-        if seg["confirmations"]!=1 or expected_blocks<errors:
+        if seg["confirmations"]!=1 or blocks!=seg["prompts"]:
             return 28,"仍缺独立复核"
-    if r["passed"]!=2 or requests<2 or tools<errors+required or blocks!=expected_blocks:
-        return 24,"证据不足，需要答题通过并至少检查一次后续工具"
+    if r["passed"]!=2 or requests<1 or tools-blocks<(4 if fp else 1):
+        return 24,"检查尚未完成，需至少核验一次后续工具"
     if live and info.get("active") is not True:
         return 25,"未确认这是进行中的回合，禁止使用旧结果放行"
-    return 0,("已核实本轮答题、三条指纹和后续工具检查" if fp else "已核实本轮关键答题通过并检查了后续工具")
+    return 0,("音频请求已接受，三条指纹和后续工具检查通过" if fp else "音频请求已接受，已检查后续工具")
 
 
 def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=False):
@@ -139,6 +149,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
         db.execute("BEGIN")
         seg=read_segment(db,key(session,turn))
         net=read_network(db,key(session,turn))
+        audio=read_audio(db,key(session,turn))
         record=db.execute("""SELECT critical,passed,misses,requests,tool_checks,blocks,reason,
                              retries,compactions,failed_requests,touched FROM turns WHERE key=?""",
                           (key(session,turn),)).fetchone()
@@ -148,7 +159,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
                               (key(session,turn),)).fetchone()
             if result: fp=dict(result)
     r=dict(record) if record else None
-    code,status=decide(info,r,live,fp,expect_fp,require_auto,seg)
+    code,status=decide(info,r,live,fp,expect_fp,require_auto,seg,audio)
     log_counts=None
     try:
         with readonly(HOME/'logs_2.sqlite') as db:
@@ -171,7 +182,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
             db.execute("BEGIN")
             k=key(session,turn)
             now=db.execute("SELECT reason,passed FROM turns WHERE key=?",(k,)).fetchone()
-            if not now or now["reason"] or now["passed"]!=2 or read_segment(db,k)!=seg or read_network(db,k)!=net:
+            if not now or now["reason"] or now["passed"]!=2 or read_segment(db,k)!=seg or read_network(db,k)!=net or read_audio(db,k)!=audio:
                 code,status=28,"校验时本轮检查发生变化，请重新核对"
     if net and code==0:
         status="已核实本回合网络异常后的最新检查及后续工具调用"
@@ -179,7 +190,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
         status="已核实最近一次压缩后的检查及后续工具调用"
     return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
            thread_suffix=thread[-8:],turn_suffix=turn[-8:],scope="live" if live else "history",
-           turn=info,guard=r,fingerprint=fp,network_recovery=net,
+           turn=info,guard=r,audio=audio,fingerprint=fp,network_recovery=net,
            post_compact=seg if seg and seg["completed"] else None,
            diagnostic_counts=log_counts,backend_identity="unknown",pool_account_identity="unknown",
            status=status,code=code)
@@ -190,8 +201,8 @@ def main():
     ap.add_argument("--thread",help="明确指定同机主聊天 UUID，仅用于历史复核")
     ap.add_argument("--turn",help="同一聊天的回合 ID 或末尾 8 位，仅用于历史复核")
     ap.add_argument("--save",action="store_true",help="只保存不含对话正文的摘要")
-    ap.add_argument("--require-fp",action="store_true",help="要求本轮三条指纹已完成，Persistent 自动要求")
-    ap.add_argument("--require-persistent",action="store_true",help="要求本轮确认为 Persistent 并由模式自动触发指纹")
+    ap.add_argument("--require-fp",action="store_true",help="要求本轮显式启用的三条指纹完成")
+    ap.add_argument("--require-persistent",action="store_true",help="要求本轮确认为 Persistent 并由模式自动触发音频")
     args=ap.parse_args()
     try:
         thread=args.thread or os.getenv("CODEX_THREAD_ID","")

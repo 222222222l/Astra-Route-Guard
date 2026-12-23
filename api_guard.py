@@ -11,9 +11,10 @@ sys.path.insert(0,str(ROOT/"v13"/"engine"))
 
 
 def main():
-    ap=argparse.ArgumentParser(description="Astra API 预检。只向 ASTRA_BASE_URL 发送合成测试，默认 4 次请求，疑似 6.2 时追加 1 次。")
+    ap=argparse.ArgumentParser(description="Astra API 预检。只向 ASTRA_BASE_URL 发送合成测试，默认一次合成音频请求。")
     ap.add_argument("--save",action="store_true",help="在 receipts 目录保存不含网关地址、密钥和原始内容的摘要")
     ap.add_argument("--self-test",action="store_true",help="仅本地测试，使用公开数据与模拟服务，不读取公司配置")
+    ap.add_argument("--fingerprint",action="store_true",help="音频通过后另取三条数字指纹")
     args=ap.parse_args()
     if args.self_test:
         import unittest
@@ -21,7 +22,7 @@ def main():
         return 0 if unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful() else 2
     try:
         import gateway
-        report=gateway.probe()
+        report=gateway.probe(fingerprint=args.fingerprint)
     except ImportError:
         report={"code":2,"reason":"missing_dependencies","backend_identity":"unknown"}
     now=datetime.now(timezone.utc)

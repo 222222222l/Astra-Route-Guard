@@ -5,7 +5,6 @@ from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from v13 import desktop_guard as d
-import guard
 
 
 class TestDesktop(unittest.TestCase):
@@ -55,23 +54,23 @@ class TestDesktop(unittest.TestCase):
         self.evt("PostModelRequest",error="connection reset",status="failed")
         self.assertEqual(self.evt("PreToolUse"),{})
 
-    def test_qa(self):
-        for i in range(200):
-            a,b,c=guard.sample(i)[1]
-            self.assertEqual(d.challenge(i)[1],f"{a}-{b}-{c}")
-        with patch.object(d.secrets,"randbits",return_value=42):
-            self.evt("UserPromptSubmit",prompt="【关键】开发")
-        self.assertIn("systemMessage",self.evt("PreToolUse",tool_name="Bash",
-                        tool_input={"command":"Write-Output 'RGQA-4-4-ADEH' && echo suffix"}))
-        out=self.evt("PreToolUse",tool_name="Bash",tool_input={"command":"Write-Output 'RGQA-4-4-ADEH'"})
-        self.assertIn("通过",out["systemMessage"])
-        self.assertEqual(self.evt("PreToolUse",tool_name="apply_patch"),{})
+    def test_marker_only_sends_synthetic_audio(self):
+        with patch.object(d,"engine",return_value={"audio":"accepted"}) as probe:
+            out=self.evt("UserPromptSubmit",prompt="【关键】开发")
+            self.assertIn("已接受",out["systemMessage"])
+            self.assertNotIn("hookSpecificOutput",out)
+            self.assertEqual(self.evt("PreToolUse",tool_name="apply_patch"),{})
+            probe.assert_called_once()
+            self.assertIsNone(probe.call_args.args[0])
+            self.assertNotIn("开发",str(probe.call_args))
 
-    def test_qa_limit(self):
-        self.evt("UserPromptSubmit",prompt="【关键】test")
-        for i in range(4):
-            self.assertEqual(self.evt("PreToolUse",tool_name="apply_patch")["hookSpecificOutput"]["permissionDecision"],"deny")
-        self.assertEqual(self.conn.execute("SELECT reason FROM turns").fetchone()[0],"qa_limit")
+    def test_rejection_stops_prompt(self):
+        with patch.object(d,"engine",return_value={"audio":"rejected"}) as probe:
+            self.assertFalse(self.evt("UserPromptSubmit",prompt="【关键】test")["continue"])
+            for i in range(4):
+                self.assertEqual(self.evt("PreToolUse",tool_name="apply_patch")["hookSpecificOutput"]["permissionDecision"],"deny")
+            probe.assert_called_once()
+        self.assertEqual(self.conn.execute("SELECT reason FROM turns").fetchone()[0],"audio_rejected")
 
     def test_no_prompt_storage(self):
         secret="NEVER_LOG_THIS"

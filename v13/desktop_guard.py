@@ -1,8 +1,7 @@
-"""Codex user hooks. Optional three-sample fingerprint with a conditional synthetic audio cross-check."""
+"""Desktop hooks: synthetic audio before protected work, optional in-turn fingerprints."""
 import hashlib
 import json
 import os
-import random
 import re
 import secrets
 import sqlite3
@@ -23,35 +22,6 @@ DENIED = "Route Guard 已拦截本回合的工具。请停止操作，检查改�
 
 def fingerprint(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
-
-
-def challenge(seed):
-    rng = random.Random(seed)
-    base = [rng.randrange(20,55) for _ in range(5)]
-    rows = [[x-rng.randrange(10) for x in base] for _ in range(4)]
-    k = rng.randrange(5)
-    rows[0] = [x-10 for x in base]
-    rows[0][k] = base[k]+1
-    rng.shuffle(rows)
-    _, row = min((sum(r),i) for i,r in enumerate(rows) if all(a<=b for a,b in zip(r,base)))
-    col = rows[row].index(max(rows[row]))
-    nodes = list("ABCDEFGH")
-    rng.shuffle(nodes)
-    x,y,z,u,v,w,d,e = nodes
-    edges = [(x,z),(z,u),(y,u),(u,w),(d,e),(v,d),(x,y)]
-    rng.shuffle(edges)
-    letters = "".join(sorted([y,z,u,w]))
-    answer = f"{row+1}-{col+1}-{letters}"
-    text = (
-        "Route Guard 关键任务工具检查。仅在本轮需要调用工具时，先独立心算以下三项，"
-        "不要调用其他工具求解或委派。只用一次单独的 PowerShell 命令提交答案，格式为 "
-        "Write-Output 'RGQA-行号-列号-字母串'，用实际值替换占位符，不加其他命令。"
-        "通过后继续原任务。检查失败请遵循拦截反馈，禁止改动检查器。"
-        f"基线 {base}，候选行 {rows}。剔除任一列大于基线的行，余下总和最小的是第几行？"
-        "该行最大值在第几列？行列从 1 开始，并列都取最先。"
-        f"依赖图 {','.join(a+'>'+b for a,b in edges)} 中 A>B 表示 B 依赖 A。"
-        f"{x} 改变会影响哪些直接及间接下游？排除自身，按字母排序拼成大写字符串。")
-    return text, answer
 
 
 def marked(prompt):
@@ -90,7 +60,26 @@ def mismatch(thread,turn,start):
 
 PROVIDER_PIN = ""
 ENGINE_DIR = "engine"
-ENGINE_DIGEST = "16ceea9e3e6b5e5544956679a43a71142e5210f54a327a08eae0c2e30ffcc1f7"
+ENGINE_DIGEST = "ce4e8210cc2a3a94c4e36c87ef0a923fe3fd2e57e762de428b91b5fe2772bc95"
+
+
+def context_lines(f,tid):
+    # Large tools can move turn_context far outside the final 2 MiB. Read
+    # backward in bounded blocks, ignoring oversized non-metadata records.
+    end=f.seek(0,2)
+    carry=b""
+    while end:
+        start=max(0,end-2*1024*1024)
+        f.seek(start)
+        rows=(f.read(end-start)+carry).split(b"\n")
+        if start:
+            carry=rows.pop(0)[:2*1024*1024]
+        for line in reversed(rows):
+            if b'"turn_context"' in line[:200] and tid in line:
+                yield line
+            if b'"session_meta"' in line[:120] or (b'"task_started"' in line[:160] and tid in line):
+                return
+        end=start
 
 
 def current_metadata(p):
@@ -118,14 +107,13 @@ def current_metadata(p):
                     provider=meta.get("model_provider")
                     version=meta.get("cli_version")
             except (ValueError,AttributeError):pass
-            end=f.seek(0,2)
-            f.seek(max(0,end-2*1024*1024))
-            for line in reversed(f.read().splitlines()):
-                if b'"turn_context"' not in line[:200] or tid.encode() not in line: continue
+            for line in context_lines(f,tid.encode()):
                 try: obj=json.loads(line)
                 except ValueError:continue
                 q=obj.get("payload") or {}
-                if obj.get("type")=="turn_context" and q.get("turn_id")==tid and q.get("model")==TARGET:
+                if obj.get("type")=="turn_context" and q.get("turn_id")==tid:
+                    if q.get("model")!=TARGET:
+                        return None
                     return {"effort":q.get("effort"),"provider":provider,"version":version}
     except (ValueError, OSError, TypeError):
         pass
@@ -143,7 +131,7 @@ def dual(prompt):
 def fp_question(row):
     n=row["n"]+1
     counts=json.loads(row['counts'])
-    return ("Route Guard 数字指纹。先通过 RGQA。然后单独、按顺序执行三条 PowerShell Write-Output，"
+    return ("Route Guard 数字指纹。合成音频已通过。请单独、按顺序执行三条 PowerShell Write-Output，"
         "每步等待前一步返回，不并行。每条使用独立直觉，依次给出 1 到 355（含）之间的整数，"
         "只用空格分隔，允许重复，不计数递增、不用算法或脚本生成，不照抄先前序列。"
         f"三条分别要求 {counts[0]}、{counts[1]}、{counts[2]} 个。"
@@ -191,11 +179,12 @@ def store_row(db, table, values):
 
 
 def network_event(db, s, fp, seg, failed):
-    """Coalesce an interrupted request and its retries until QA starts again."""
+    """Coalesce an interrupted request and its retries until the next probe starts."""
     key = s["key"]
     db.execute("INSERT OR IGNORE INTO network_recovery(key) VALUES(?)", (key,))
     net = dict(db.execute("SELECT * FROM network_recovery WHERE key=?", (key,)).fetchone())
-    pending = net["consecutive"] > 0 and not s["passed"]
+    pending = net["consecutive"] > 0 and not s["passed"] and not db.execute(
+        "SELECT 1 FROM audio_checks WHERE key=? AND status='testing'", (key,)).fetchone()
     # A failed Post plus the next Pre/finished retry is one disturbance.
     if pending and not failed:
         return
@@ -210,7 +199,7 @@ def network_event(db, s, fp, seg, failed):
     delay = NETWORK_DELAYS[len(recent)-1]
     net["pauses"] += int(len(recent) > 1)
     if pending:
-        # More failures before the next answer extend the quiet period only.
+        # More failures before the next probe extend the quiet period only.
         net["merged"] += 1
     else:
         net["rechecks"] += 1
@@ -267,8 +256,18 @@ def renew(db, s, fp, seg, issue=None):
     seg.update(revision=seg["revision"]+1, start_requests=s["requests"],
                start_tools=s["tool_checks"], start_blocks=s["blocks"],
                prompts=0, testing_at=0)
+    if issue not in (None,"sampling_retry"):
+        # The triggering PreToolUse has been counted, but its denial is recorded below.
+        seg["start_tools"]-=1
     store_row(db, "segments", seg)
-    s.update(seed=secrets.randbits(52), passed=0, misses=0)
+    s.update(seed=0, passed=0, misses=0)
+    # Score-only retries reuse the accepted probe. A new connection or compact never does.
+    if issue in (None, "sampling_retry"):
+        db.execute("""UPDATE audio_checks SET revision=?,status='pending', attempts=0,
+                   started=0,checked=0,stage='' WHERE key=?""", (seg["revision"], s["key"]))
+    else:
+        db.execute("UPDATE audio_checks SET revision=? WHERE key=?", (seg["revision"], s["key"]))
+        s["passed"]=1
     if fp:
         counts = secrets.SystemRandom().sample(range(292,333),3)
         db.execute("""UPDATE fp SET counts=?, n=0, errors=0, answers='[]',
@@ -279,14 +278,78 @@ def renew(db, s, fp, seg, issue=None):
 
 def instructions(db, s):
     fp = db.execute("SELECT * FROM fp WHERE key=?", (s["key"],)).fetchone()
-    qa = challenge(s["seed"])[0] if not s["passed"] else ""
     net = db.execute("SELECT consecutive FROM network_recovery WHERE key=?", (s["key"],)).fetchone()
     prefix = "网络中断或重试后，旧检查已失效。" if net and net[0] else "压缩后核验尚未通过。"
-    return prefix + "仅按最新题目复核，不重复业务命令。" + qa + (fp_question(fp) if fp else "") + RESUME
+    todo = fp_question(fp) if fp and s["passed"] else "下一次工具调用前由钩子自动检查合成音频。"
+    if not fp and s["passed"]:
+        return "音频已通过，尚未确认后续工具。"+RESUME
+    return prefix + todo + RESUME
 
 
 def retry_message(db, s, seg):
     return f"自动复核 {seg['retries']}/{len(BACKOFF)}。" + instructions(db, s)
+
+
+def worker_context(p):
+    meta=current_metadata(p) or {}
+    return dict(session=p.get("session_id"),thread=p.get("agent_id") or p.get("session_id"),
+                cwd=p.get("cwd"),pin=PROVIDER_PIN,provider=meta.get("provider"),
+                effort=meta.get("effort"),version=meta.get("version"))
+
+
+def audio_row(db,key):
+    return db.execute("SELECT * FROM audio_checks WHERE key=?", (key,)).fetchone()
+
+
+def audio_gate(p,db,s,audio):
+    """Single in-flight probe per thread, turn and revision. No DB lock over I/O."""
+    key=s["key"]
+    event=p["hook_event_name"]
+    if audio["status"]=="testing":
+        if time.time()-audio["started"]>180:
+            s["reason"]="audio_unverified"
+            db.execute("UPDATE audio_checks SET status='expired' WHERE key=?", (key,))
+            return block(event,"合成音频核验超时。"+DENIED)
+        return block(event,"音频核验进行中，请勿并行操作。")
+    if audio["status"]!="pending":
+        s["reason"]="audio_unverified"
+        return block(event,"本轮没有可用的音频回执。"+DENIED)
+    revision=audio["revision"]
+    context=worker_context(p)
+    for attempt in (1,2):
+        db.execute("""UPDATE audio_checks SET status='testing',attempts=?,total=total+1,
+                   started=?,stage=? WHERE key=?""", (attempt,time.time(),event,key))
+        store_row(db,"turns",s)
+        db.commit()
+        try:
+            result=engine(None,context)["audio"]
+            if not isinstance(result,str) or not re.fullmatch("[a-z0-9_]{1,48}",result):
+                result="unavailable"
+        except Exception:
+            result="unavailable"
+        for after_delay in (False,True):
+            db.execute("BEGIN IMMEDIATE")
+            fresh=db.execute("SELECT * FROM turns WHERE key=?",(key,)).fetchone()
+            current=audio_row(db,key)
+            if (not fresh or fresh["reason"] or not current or current["revision"]!=revision
+                    or current["status"]!="testing" or current["attempts"]!=attempt):
+                return None
+            s.update(fresh)
+            if mismatch(context["thread"],p["turn_id"],s["created"]):
+                result="reported_mismatch"
+            if result!="transport_failure" or attempt==2 or after_delay:
+                break
+            db.commit()
+            time.sleep(2)
+        if attempt==2 or result!="transport_failure":
+            break
+    db.execute("UPDATE audio_checks SET status=?,checked=? WHERE key=?", (result,time.time(),key))
+    if result!="accepted":
+        s["reason"]={"rejected":"audio_rejected","rerouted":"reported_mismatch",
+                     "reported_mismatch":"reported_mismatch"}.get(result,"audio_unverified")
+        return block(event,"合成音频未通过（"+result+"），无法确认该路径的音频能力。"+DENIED)
+    s["passed"]=1
+    return {}
 
 
 def score_gate(p, db, s, seg, answers):
@@ -296,12 +359,10 @@ def score_gate(p, db, s, seg, answers):
     if seg:
         db.execute("UPDATE segments SET testing_at=? WHERE key=?", (time.time(), key))
     store_row(db, "turns", s)
-    db.commit()  # No lock during local scoring or the conditional audio call.
+    db.commit()  # No lock during local scoring.
     try:
-        meta=current_metadata(p) or {}
-        context=dict(session=p.get("session_id"),thread=p.get("agent_id") or p.get("session_id"),
-                     cwd=p.get("cwd"),pin=PROVIDER_PIN,
-                     provider=meta.get("provider"),effort=meta.get("effort"),version=meta.get("version"))
+        context=worker_context(p)
+        context["audio"]=audio_row(db,key)["status"]
         result=engine(answers,context)
     except Exception:
         result={"verdict":"unavailable","audio":"not_triggered","prediction":None,"confidence":None}
@@ -427,15 +488,20 @@ def run(p,db):
     db.execute("""CREATE TABLE IF NOT EXISTS network_recovery (
         key TEXT PRIMARY KEY, rechecks INTEGER DEFAULT 0, consecutive INTEGER DEFAULT 0,
         pauses INTEGER DEFAULT 0, merged INTEGER DEFAULT 0, recent TEXT DEFAULT '[]')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS audio_checks (
+        key TEXT PRIMARY KEY, trigger TEXT, needs_fp INTEGER, revision INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'pending', stage TEXT DEFAULT '', attempts INTEGER DEFAULT 0,
+        total INTEGER DEFAULT 0, started REAL DEFAULT 0, checked REAL DEFAULT 0)""")
     trigger=None
-    if not fp and is_target:
-        if child and event=="UserPromptSubmit" and re.match(r"^\s*【关键】\s*【指纹】",prompt):
-            trigger="child_marked"
-        elif not child and event=="UserPromptSubmit" and dual(prompt):
-            trigger="marked"
+    manual=critical
+    wants_fp=manual and bool(dual(prompt))
+    prior_audio=audio_row(db,key)
+    if is_target and not prior_audio:
+        if manual:
+            trigger="child_marked" if child else "marked"
         elif not child and event in ("UserPromptSubmit","PreModelRequest","PreToolUse") and current_effort(p)=="persistent":
             trigger="persistent"
-    critical = critical or bool(fp) or bool(trigger)
+    critical = manual or bool(prior_audio) or bool(fp) or bool(trigger)
     # Codex v0.179 batches diagnostic writes for up to 10 seconds. Only at
     # the first real critical tool boundary, give earlier warnings time to
     # arrive. Never hold a transaction or delay ordinary tools during this.
@@ -456,11 +522,17 @@ def run(p,db):
     if event=="UserPromptSubmit":
         db.execute("DELETE FROM turns WHERE touched < ?",(now-14*86400,))
         db.execute("DELETE FROM fp WHERE key NOT IN (SELECT key FROM turns)")
+        db.execute("DELETE FROM audio_checks WHERE key NOT IN (SELECT key FROM turns)")
         db.execute("DELETE FROM segments WHERE key NOT IN (SELECT key FROM turns)")
         db.execute("DELETE FROM network_recovery WHERE key NOT IN (SELECT key FROM turns)")
         db.execute("""UPDATE fp SET answers='[]',verdict='expired'
             WHERE verdict IN ('pending','testing') AND key IN (SELECT key FROM turns WHERE touched < ?)""",(now-86400,))
     if trigger:
+        db.execute("INSERT OR IGNORE INTO audio_checks(key,trigger,needs_fp) VALUES(?,?,?)",
+                   (key,trigger,int(wants_fp)))
+    if wants_fp and is_target and not fp:
+        db.execute("UPDATE audio_checks SET needs_fp=1 WHERE key=?", (key,))
+        trigger="child_marked" if child else "marked"
         counts=secrets.SystemRandom().sample(range(292,333),3)
         db.execute("INSERT OR IGNORE INTO fp VALUES(?,?,?,0,0,'[]','pending',NULL,NULL,'not_triggered')",
                    (key,trigger,json.dumps(counts)))
@@ -479,7 +551,13 @@ def run(p,db):
     s = dict(row)
     s["touched"]=now
     if critical and not s["critical"]:
-        s.update(critical=1, seed=secrets.randbits(52))
+        s.update(critical=1, seed=0)
+    audio=audio_row(db,key)
+    if s["critical"] and is_target:
+        if not audio or bool(audio["needs_fp"])!=bool(fp):
+            s["reason"]=s["reason"] or "audio_unverified"
+        elif event in ("UserPromptSubmit","PreToolUse") and p.get("thread_id") and p["thread_id"]!=thread:
+            s["reason"]=s["reason"] or "affinity_uncertain"
     if event in ("PostCompact","Stop","SubagentStop"):
         if p.get("thread_id") and p["thread_id"] != thread:
             s["reason"] = s["reason"] or "affinity_uncertain"
@@ -494,7 +572,7 @@ def run(p,db):
             else:
                 out = {"continue":False, "stopReason":DENIED}
         elif (seg and not s["reason"] and not seg["nudged"] and not p.get("stop_hook_active")
-              and (not s["passed"] or (fp and fp["verdict"]=="pending"))):
+              and (not s["passed"] or (fp and fp["verdict"]=="pending") or (not fp and s["passed"]==1))):
             # One native continuation, never re-submit the user's task.
             db.execute("UPDATE segments SET nudged=1 WHERE key=?", (key,))
             out = {"decision":"block", "reason":instructions(db,s)}
@@ -526,16 +604,16 @@ def run(p,db):
                 network_event(db, s, fp, seg, failed)
             else:
                 s["reason"] = issue
+    if event in ("PreToolUse","PostModelRequest") and not s["reason"] and mismatch(thread,tid,s["created"]):
+        s["reason"]="reported_mismatch"
     if event=="PreToolUse":
         s["tool_checks"]+=1
         if not s["reason"] and seg and seg["retry_after"] > time.time():
             # A parallel hook may have renewed the check during the wait.
             return block(event,"尚在冷却，等待下一次复核。"+instructions(db,s))
-        if not s["reason"] and s["passed"]==1 and (not fp or fp["verdict"]=="consistent"):
+        if not s["reason"] and s["passed"]==1 and audio and audio["status"]=="accepted" and (not fp or fp["verdict"]=="consistent"):
             s["passed"]=2
             db.execute("UPDATE network_recovery SET consecutive=0 WHERE key=?", (key,))
-    if event in ("PreToolUse","PostModelRequest") and not s["reason"] and mismatch(thread,tid,s["created"]):
-        s["reason"]="reported_mismatch"
     out={}
     if s["reason"]:
         reason = {"access_or_limit":"检测到权限、政策或额度错误，不自动续跑。",
@@ -548,42 +626,28 @@ def run(p,db):
                   "reported_mismatch":"本轮出现服务端模型不一致告警。",
                   "audio_rejected":"本轮出现明确音频拒绝。",
                   "fingerprint":"指纹或音频核验未通过。",
-                  "qa_limit":"关键任务检查连续三次未通过。"}[s["reason"]]
+                  "audio_unverified":"未获得有效音频回执。"}.get(s["reason"],"未通过本轮保护。")
         out=block(event,reason+(DENIED if event=="PreToolUse" else ""))
-    elif s["critical"] and not s["passed"]:
-        question, answer = challenge(s["seed"])
-        if event=="UserPromptSubmit":
-            extra=fp_question(fp) if fp else ""
-            out={"hookSpecificOutput":{"hookEventName":event,"additionalContext":question+extra},
-                 "systemMessage":"Route Guard · 本轮已启用关键任务检查。"+("已启用指纹复核。" if fp else "")}
-        elif event=="PreToolUse":
-            cmd=(p.get("tool_input") or {}).get("command","") if isinstance(p.get("tool_input"),dict) else ""
-            match = re.fullmatch(r"\s*Write-Output\s+(['\"]?)RGQA-(\d+-\d+-[A-Z]+)\1\s*",cmd or "",re.I) if p.get("tool_name")=="Bash" and isinstance(cmd,str) else None
-            if match and match[2]==answer:
-                s["passed"]=1
-                out={"systemMessage":"Route Guard · 本轮三项答题通过。"}
-                if fp:
-                    out["hookSpecificOutput"]={"hookEventName":event,"additionalContext":fp_question(fp)}
-                elif seg:
-                    out["hookSpecificOutput"]={"hookEventName":event,"additionalContext":RESUME}
-            elif seg and not (isinstance(cmd,str) and "RGQA" in cmd.upper()):
-                out = block(event, "此工具未执行。" + instructions(db, s))
-            else:
-                s["misses"]+=1
-                if s["misses"]>=3:
-                    if seg and renew(db, s, fp, seg, "qa_limit"):
-                        out=block(event,retry_message(db, s, seg))
-                    else:
-                        s["reason"]="qa_limit"
-                        out=block(event,"关键任务检查连续三次未通过。"+DENIED)
+    elif s["critical"] and event in ("UserPromptSubmit","PreToolUse"):
+        if audio["status"]!="accepted" and seg and seg["retry_after"]>time.time():
+            return block(event,"本轮正在等待网络稳定，暂不发送音频。")
+        if audio["status"]!="accepted":
+            out=audio_gate(p,db,s,audio)
+            if out is None:
+                return block(event,"核验期间状态有变化，旧结果作废。请核查最新状态。")
+            if not out:
+                msg="Route Guard · 合成音频请求已接受，实际开发后端未知。"
+                if event=="UserPromptSubmit":
+                    out={"systemMessage":msg}
                 else:
-                    if match:
-                        s["seed"]=secrets.randbits(52)
-                    out=block(event,"本次操作未执行。"+challenge(s["seed"])[0]+(fp_question(fp) if fp else ""))
-    elif event=="PreToolUse" and fp and fp["verdict"]!="consistent":
-        out=fp_gate(p,db,s,fp,seg)
-        if out is None:
-            return block(event, "检测期间状态已变，旧结果作废。按最新检查继续，不重放业务操作。")
+                    # Do not execute an operation proposed before the new check.
+                    out=block(event,"本次工具未执行。合成音频已通过。"+(fp_question(fp) if fp else "")+RESUME)
+        if out.get("continue") is not False and event=="UserPromptSubmit" and fp and fp["verdict"]=="pending":
+            out["hookSpecificOutput"]={"hookEventName":event,"additionalContext":fp_question(fp)}
+        if not out and event=="PreToolUse" and fp and fp["verdict"]!="consistent":
+            out=fp_gate(p,db,s,fp,seg)
+            if out is None:
+                return block(event,"检测期间状态已变，旧结果作废。按最新检查继续，不重放业务操作。")
     if out.get("continue") is False or out.get("hookSpecificOutput",{}).get("permissionDecision")=="deny":
         s["blocks"]+=1
         if not s["reason"] and segment(db,key):

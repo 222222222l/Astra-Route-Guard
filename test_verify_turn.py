@@ -31,6 +31,7 @@ class TestEvidence(unittest.TestCase):
         self.db=sqlite3.connect(self.root/"turns.sqlite")
         self.addCleanup(self.db.close)
         self.start(self.turn)
+        self.audio=self.enterContext(patch.object(d,"engine",return_value={"audio":"accepted"}))
 
     def start(self,tid):
         with self.path.open("a",encoding="utf-8") as f:
@@ -43,10 +44,8 @@ class TestEvidence(unittest.TestCase):
             return d.run(dict(session_id=self.thread,turn_id=self.turn,model=v.TARGET,hook_event_name=e,**args),self.db)
 
     def good(self):
-        with patch.object(d.secrets,"randbits",return_value=42):
-            self.hook("UserPromptSubmit",prompt="【关键】test")
+        self.hook("UserPromptSubmit",prompt="【关键】test")
         self.hook("PreModelRequest")
-        self.hook("PreToolUse",tool_name="Bash",tool_input={"command":"Write-Output 'RGQA-4-4-ADEH'"})
         self.hook("PreModelRequest")
         self.hook("PreToolUse",tool_name="Bash",tool_input={"command":"Write-Output 'OK'"})
 
@@ -82,11 +81,9 @@ class TestEvidence(unittest.TestCase):
         self.hook("UserPromptSubmit",prompt="ordinary")
         self.assertEqual(self.check(),22)
 
-    def test_only_answer(self):
-        with patch.object(d.secrets,"randbits",return_value=42):
-            self.hook("UserPromptSubmit",prompt="【关键】test")
+    def test_audio_without_tool(self):
+        self.hook("UserPromptSubmit",prompt="【关键】test")
         self.hook("PreModelRequest")
-        self.hook("PreToolUse",tool_name="Bash",tool_input={"command":"Write-Output 'RGQA-4-4-ADEH'"})
         self.assertEqual(self.check(),24)
 
     def test_later_block(self):

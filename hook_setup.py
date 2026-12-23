@@ -5,7 +5,7 @@ import guard
 from v13 import desktop_guard as dg
 from v13.engine.codex_provider import binding
 
-VERSION="1.7.0"
+VERSION="1.8.0"
 HERE=Path(__file__).resolve().parent
 SOURCE=HERE/"v13/desktop_guard.py"
 APP=guard.BASE/"desktop"
@@ -21,7 +21,7 @@ def definitions(script,exe_path=None,raw=None):
     digest=hashlib.sha256(script.read_bytes() if raw is None else raw).hexdigest()
     code=f"import hashlib,sys;p=sys.argv[1];b=open(p,'rb').read();hashlib.sha256(b).hexdigest()=='{digest}' or sys.exit(2);exec(compile(b,p,'exec'),dict(__name__='__main__',__file__=p))"
     cmd=f'{exe} -I -S -B -X utf8 -c "{code}" {path}'
-    return {name:[{"hooks":[dict(type="command",command=cmd,timeout={"PreToolUse":105,"Stop":60,"SubagentStop":60}.get(name,6),
+    return {name:[{"hooks":[dict(type="command",command=cmd,timeout={"UserPromptSubmit":185,"PreToolUse":240,"Stop":60,"SubagentStop":60}.get(name,6),
              statusMessage="Route Guard · "+name)]}] for name in dg.EVENTS}
 
 
@@ -102,7 +102,7 @@ def merge(home,app,raw,defs):
         raise ValueError("Existing installation paused")
     if meta.exists():
         record=json.loads(meta.read_bytes())
-        if record.get("source")=="personal" or record.get("version") not in (None,"1.5.0","1.6.0","1.6.1",VERSION) or raw is None or digest(raw)!=record.get("hooks_sha"):
+        if record.get("source")=="personal" or record.get("version") not in (None,"1.5.0","1.6.0","1.6.1","1.7.0",VERSION) or raw is None or digest(raw)!=record.get("hooks_sha"):
             raise ValueError("Different installation or modified hooks. Kept intact.")
         old=installed_script(app)
         if record.get("version") is None:
@@ -111,6 +111,8 @@ def merge(home,app,raw,defs):
             known={"9e4675b71adecb3f9c6ad77b09e9354ef3aaa3d2be98a5bc17961fb437ca67ff",
                    "8e14294a92595aa39b70a3a4580fa453910079dbd7a8084917c5c12cf80898ae"}
             prior=definitions(old,previous)
+            for name in ("UserPromptSubmit","PreToolUse"):
+                prior[name][0]["hooks"][0]["timeout"]=105 if name=="PreToolUse" else 6
             prior={k:v for k,v in prior.items() if k not in ("PostCompact","Stop","SubagentStop")}
             if digest(old.read_bytes()) not in known or doc!={"hooks":prior}:
                 raise ValueError("Unknown installation")
@@ -119,7 +121,7 @@ def merge(home,app,raw,defs):
             if record["script_sha"]!=digest(old.read_bytes()):raise ValueError("Changed hook script")
             slots=record["slots"]
         expected=set(defs)
-        if record.get("version")!=VERSION:
+        if record.get("version") not in ("1.7.0",VERSION):
             expected.discard("SubagentStop")
         if record.get("version") in (None,"1.5.0"):
             expected-= {"PostCompact","Stop"}

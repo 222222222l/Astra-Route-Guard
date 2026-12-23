@@ -12,7 +12,6 @@ ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT/"v13/engine"))
 import gateway as g
 import fp_worker
-import guard
 
 def samples(model):
     return json.loads((ROOT/"fixtures"/(model+".json")).read_bytes())
@@ -31,10 +30,9 @@ class ProbeTest(unittest.TestCase):
         body=json.loads(req.content)
         i=len(self.calls)
         model=g.MODEL
-        if i==1:reply=json.dumps(guard.sample(42)[1])
-        elif i<=4:reply=self.answers[i-2]["text"]
-        else:reply="AUDIO_OK"
-        if i==5 and self.reject:
+        if i==1:reply="AUDIO_OK"
+        else:reply=self.answers[i-2]["text"]
+        if i==1 and self.reject:
             return httpx.Response(400,json={"error":{"message":self.reject}})
         if "messages" in body:
             return httpx.Response(200,json={"model":model,
@@ -48,8 +46,7 @@ class ProbeTest(unittest.TestCase):
         os.environ["ASTRA_API"]=api
         self.answers=samples(model)
         self.reject=reject
-        with patch.object(g.secrets,"randbits",return_value=42):
-            report=g.probe(httpx.MockTransport(self.respond))
+        report=g.probe(httpx.MockTransport(self.respond),fingerprint=True)
         for req in self.calls:
             self.assertEqual(req.headers["session_id"],"stable-test")
             self.assertEqual(req.headers["authorization"],"Bearer test-marker")
@@ -61,6 +58,28 @@ class ProbeTest(unittest.TestCase):
         for secret in ("proxy.invalid","test-marker","stable-test","AUDIO_OK"):
             self.assertNotIn(secret,json.dumps(report))
         return report
+
+    def test_text_only_proxy_can_echo_the_ack(self):
+        # Counterexample: this fake endpoint ignores every input_audio block.
+        def strip_audio(req):
+            msg=json.loads(req.content)["input"][0]["content"]
+            self.assertTrue(any(x["type"]=="input_audio" for x in msg))
+            text=next(x["text"] for x in msg if x["type"]=="input_text")
+            ack=text.split()[-1].rstrip(".")
+            return httpx.Response(200,json={"status":"completed","model":g.MODEL,
+                "output":[{"type":"message","content":[{"type":"output_text","text":ack}]}]})
+        report=g.probe(httpx.MockTransport(strip_audio))
+        self.assertEqual(report["verdict"],"audio_accepted")
+        self.assertEqual(report["backend_identity"],"unknown")
+        self.assertNotIn("prediction",report)
+
+    def test_single_audio_default(self):
+        self.reject=None
+        report=g.probe(httpx.MockTransport(self.respond))
+        self.assertEqual((report["code"],report["calls"],report["samples"],report["audio"]),(0,1,0,"accepted"))
+        self.assertEqual(report["backend_identity"],"unknown")
+        self.assertNotIn("qa",report)
+        self.assertEqual(json.loads(self.calls[0].content)["input"][0]["content"][1]["type"],"input_audio")
 
     def test_responses(self):
         report=self.run_probe(g.MODEL)
@@ -78,25 +97,25 @@ class ProbeTest(unittest.TestCase):
 
     def test_conflict(self):
         report=self.run_probe(g.SECOND)
-        self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,5,"conflicting"),report)
-        wav=json.loads(self.calls[-1].content)["input"][0]["content"][1]["input_audio"]
+        self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,4,"conflicting"),report)
+        wav=json.loads(self.calls[0].content)["input"][0]["content"][1]["input_audio"]
         self.assertEqual(base64.b64decode(wav["data"])[:4],b"RIFF")
 
     def test_sol(self):
         with patch.object(fp_worker,"score",return_value=("gpt-6.2-sol",.85)):
             report=self.run_probe(g.SECOND)
-            self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,5,"conflicting"),report)
+            self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,4,"conflicting"),report)
 
     def test_rejection(self):
         report=self.run_probe(g.SECOND,"chat","Audio input is not supported by this model")
-        self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,5,"audio_rejected"),report)
+        self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,1,"audio_rejected"),report)
 
     def test_malformed_audio(self):
         report=self.run_probe(g.SECOND,reject="gateway: unknown field input_audio")
-        self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,5,"uncertain"),report)
+        self.assertEqual((report["code"],report["calls"],report["verdict"]),(2,1,"unverified"),report)
 
     def test_failures(self):
-        for status,expected in [(429,"rate_limited"),(401,"authentication_or_access"),(503,"gateway_error"),(307,"redirect_refused")]:
+        for status,expected in [(429,"rate_limited"),(401,"authentication_or_access"),(503,"transport_failure"),(307,"redirect_refused")]:
             def fail(req):
                 return httpx.Response(status,headers={"Location":"https://wrong.invalid/"},text="secret-data")
             report=g.probe(httpx.MockTransport(fail))
@@ -109,11 +128,11 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(report["code"],2)
         self.assertEqual(report["calls"],0)
 
-    def test_bad_qa(self):
+    def test_bad_ack(self):
         def fail(req):return httpx.Response(200,json={"status":"completed","model":g.MODEL,
                 "output":[{"type":"message","content":[{"type":"output_text","text":"wrong"}]}]})
         report=g.probe(httpx.MockTransport(fail))
-        self.assertEqual((report["reason"],report["calls"]),("wrong_answer",1))
+        self.assertEqual((report["reason"],report["calls"]),("unexpected_reply",1))
 
     def test_declared_switch(self):
         with self.assertRaisesRegex(g.Stop,"reported_62"):

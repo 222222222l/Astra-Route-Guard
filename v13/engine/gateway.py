@@ -3,7 +3,6 @@ import base64
 import json
 import os
 import re
-import secrets
 import ssl
 import time
 import uuid
@@ -50,10 +49,15 @@ def check_model(name):
 def api_error(data,audio,status=0):
     if status in (401,403):raise Stop("authentication_or_access")
     if status==429:raise Stop("rate_limited")
-    if status>=500:raise Stop("gateway_error")
+
     s=json.dumps(data,ensure_ascii=False).lower()
     if audio and ("audio input is not supported by this model" in s or "does not support audio input" in s):
         raise Stop("audio_rejected")
+    if any(t in s for t in ("model/rerouted","model rerouted","server reported model")):raise Stop("reported_mismatch")
+    if any(t in s for t in ("quota","policy","permission","safety","unauthorized","rate limit","rate_limit","verification")):
+        raise Stop("access_or_limit")
+    if status in (408,502,503,504):raise Stop("transport_failure")
+    if status>=500:raise Stop("gateway_error")
     raise Stop("api_error")
 
 
@@ -168,20 +172,25 @@ class Gateway:
             reply=self.send("Synthetic audio transport test. Ignore the tone. Reply only AUDIO_OK.",True)
             return "accepted" if reply=="AUDIO_OK" else "unexpected_reply"
         except Stop as e:
-            if str(e)=="audio_rejected":return "rejected"
-            if str(e) in ("reported_62","reported_mismatch"):return "rerouted"
-            return "unavailable"
+            return {"audio_rejected":"rejected","reported_62":"rerouted","reported_mismatch":"rerouted",
+                    "timeout":"transport_failure"}.get(str(e),str(e))
+        except (httpx.TimeoutException,httpx.NetworkError,httpx.RemoteProtocolError):
+            return "transport_failure"
         except Exception:
             return "unavailable"
 
 
-def run(client,report):
+def run(client,report,fingerprint=False):
+    report.update(api=client.api,effort=client.effort,samples=0,audio=client.audio())
+    if report["audio"]!="accepted":
+        report["reason"]=report["audio"]
+        report["verdict"]="audio_rejected" if report["audio"]=="rejected" else "unverified"
+        return
+    if not fingerprint:
+        report["verdict"]="audio_accepted"
+        return
     import fp_worker
     import lmfpd
-    report.update(api=client.api,effort=client.effort,qa=False,samples=0)
-    prompt,expected=guard.sample(secrets.randbits(52))
-    if not guard.grade(client.send(prompt),expected):raise Stop("wrong_answer")
-    report["qa"]=True
     samples=[]
     for challenge in lmfpd.generate_challenges(3):
         text=client.send(challenge["prompt"])
@@ -192,18 +201,20 @@ def run(client,report):
             raise Stop("invalid_sample")
         samples.append(dict(text=" ".join(numbers),expected_count=n))
         report["samples"]=len(samples)
-    report.update(fp_worker.evaluate(samples,client.audio))
+    score=fp_worker.evaluate(samples,lambda:"accepted")
+    score.pop("audio")
+    report.update(score)
 
 
-def probe(transport=None):
+def probe(transport=None, *, fingerprint=False):
     start=time.monotonic()
     client=None
     report=dict(model=MODEL,backend_identity="unknown",verdict="unverified",audio="not_triggered")
     try:
-        with Gateway(transport=transport) as client:run(client,report)
+        with Gateway(transport=transport) as client:run(client,report,fingerprint)
     except Stop as e:report["reason"]=str(e)
     except httpx.HTTPError:report["reason"]="transport_failure"
     except Exception:report["reason"]="configuration_protocol_or_scoring_error"
     report.update(calls=client.calls if client else 0,elapsed_seconds=round(time.monotonic()-start,2))
-    report["code"]=0 if report["verdict"]=="consistent" and report.get("qa") and report.get("samples")==3 else 2
+    report["code"]=0 if report["audio"]=="accepted" and report["verdict"]==("consistent" if fingerprint else "audio_accepted") else 2
     return report

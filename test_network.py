@@ -69,10 +69,10 @@ class Network(unittest.TestCase):
         self.assertEqual(self.call("Stop"),{})
         self.assertFalse(self.h.compact()["continue"])
 
-    def test_repeated_interruption_during_qa_is_bounded(self):
+    def test_repeated_interruption_during_fingerprint_is_bounded(self):
         for _ in range(d.NETWORK_WITHOUT_PROGRESS):
             self.lost("connection reset by peer")
-            self.h.qa()
+            self.h.renew_audio()
             self.h.h.reply(1)
         self.lost()
         self.assertEqual(self.row("turns")["reason"],"network_limit")
@@ -80,7 +80,7 @@ class Network(unittest.TestCase):
 
     def test_stale_worker_cannot_release(self):
         self.lost()
-        self.h.qa()
+        self.h.renew_audio()
         def race(*args):
             self.lost("broken pipe")
             return dict(prediction=d.TARGET,verdict="consistent",confidence=1.,audio="not_triggered")
@@ -173,7 +173,8 @@ class Network(unittest.TestCase):
             send("PreModelRequest")
             return send("PreToolUse",tool_name="Bash",tool_input={"command":command})
         def verify():
-            tool("Write-Output 'RGQA-"+d.challenge(state("turns")["seed"])[1]+"'")
+            if state("audio_checks")["status"]!="accepted":
+                self.h.denied(tool("work"))
             result=dict(prediction=d.TARGET,verdict="consistent",confidence=.99,audio="not_triggered")
             with patch.object(d,"engine",return_value=result) as engine:
                 for n in (1,2,3):
@@ -234,18 +235,17 @@ class Evidence(unittest.TestCase):
         self.assertEqual(report["fingerprint"]["trigger"],"child_marked")
         self.assertEqual(report["code"],28)
 
-    def test_qa_only_recovery_not_mislabeled_as_compaction(self):
+    def test_audio_only_recovery_not_mislabeled_as_compaction(self):
         h=test_compaction.test_verify_turn.TestEvidence("test_success")
         h.setUp()
         self.addCleanup(h.doCleanups)
         h.good()
         h.hook("PostModelRequest",status="failed",error="stream disconnected")
         self.assertNotEqual(h.check(),0)
-        seed=h.db.execute("SELECT seed FROM turns").fetchone()[0]
         with h.db:
             h.db.execute("UPDATE segments SET retry_after=0")
         h.hook("PreModelRequest")
-        h.hook("PreToolUse",tool_name="Bash",tool_input={"command":"Write-Output 'RGQA-"+d.challenge(seed)[1]+"'"})
+        h.hook("PreToolUse",tool_name="apply_patch")
         h.hook("PreModelRequest")
         h.hook("PreToolUse",tool_name="apply_patch")
         report=verify_turn.inspect(h.thread,h.thread)

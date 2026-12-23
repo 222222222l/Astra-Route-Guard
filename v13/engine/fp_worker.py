@@ -39,7 +39,11 @@ if __name__=="__main__":
     try:
         import codex_provider
         data=json.load(sys.stdin)
-        result=evaluate(data["samples"],lambda:codex_provider.audio(data["context"]))
+        # Numeric scoring never initiates a second probe.
+        if data["samples"] is None:
+            result={"audio":codex_provider.audio(data["context"])}
+        else:
+            result=evaluate(data["samples"],lambda:data["context"].get("audio","not_triggered"))
     except Exception:
         result={"prediction":None,"confidence":None,"audio":"not_triggered","verdict":"unscorable"}
     print(json.dumps(result))

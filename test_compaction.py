@@ -33,19 +33,19 @@ class Recovery(unittest.TestCase):
 
     def code(self):
         return verify_turn.decide(dict(model=d.TARGET, effort="persistent", active=True),
-                                  self.row("turns"), True, self.row("fp"), True, True,
-                                  self.row("segments"))[0]
+                                  self.row("turns"), True, self.row("fp"), True, False,
+                                  self.row("segments"), self.row("audio_checks"))[0]
 
     def compact(self, trigger="auto"):
         return self.call("PostCompact", trigger=trigger)
 
-    def qa(self):
-        seed = self.row("turns")["seed"]
-        out = self.tool("Write-Output 'RGQA-"+d.challenge(seed)[1]+"'")
-        self.assertIn("通过", out["systemMessage"])
+    def renew_audio(self):
+        if self.row("audio_checks")["status"]!="accepted":
+            self.denied(self.tool("work"))
+            self.assertEqual(self.row("audio_checks")["status"],"accepted")
 
     def score(self, verdict="consistent", audio="not_triggered", pred=d.TARGET):
-        self.qa()
+        self.renew_audio()
         result = dict(prediction=pred, confidence=.98, audio=audio, verdict=verdict)
         with patch.object(d, "engine", return_value=result):
             for n in (1,2,3):
@@ -84,12 +84,12 @@ class Recovery(unittest.TestCase):
 
     def test_partial_group_erased_and_scoring_race(self):
         self.compact()
-        self.qa()
+        self.renew_audio()
         self.h.reply(1)
         self.assertNotEqual(self.row("fp")["answers"], "[]")
         self.compact()
         self.assertEqual(self.row("fp")["answers"], "[]")
-        self.qa()
+        self.renew_audio()
         def compact_while_worker_scores(*args):
             self.compact()
             return dict(prediction=d.TARGET,verdict="consistent",confidence=1.,audio="not_triggered")
@@ -167,24 +167,15 @@ class Recovery(unittest.TestCase):
         self.denied(self.tool("work"))
         self.assertEqual(self.row("segments")["total_retries"],0)
 
-    def test_wrong_qa_one_retry_then_success(self):
-        self.compact()
-        for _ in range(3):
-            self.denied(self.tool("Write-Output 'RGQA-0-0-Z'"))
-        self.assertEqual(self.row("segments")["last_issue"],"qa_limit")
-        self.score()
-        self.assertEqual(self.tool("work"),{})
-        self.assertEqual(self.code(),0)
-
     def test_invalid_fp_refreshes_entire_group(self):
         self.compact()
-        self.qa()
+        self.renew_audio()
         self.h.reply(1)
         for _ in range(3):
             self.denied(self.h.reply(1))
         self.assertEqual(self.row("segments")["last_issue"],"invalid")
         self.assertEqual(self.row("fp")["answers"],"[]")
-        self.assertEqual(self.row("turns")["passed"],0)
+        self.assertEqual(self.row("turns")["passed"],1)
         self.score()
         self.assertEqual(self.tool("work"),{})
         self.assertEqual(self.code(),0)
@@ -197,7 +188,7 @@ class Recovery(unittest.TestCase):
 
     def test_warning_arriving_while_scoring(self):
         self.compact()
-        self.qa()
+        self.renew_audio()
         def warning(*args):
             with patch.object(d,"mismatch",return_value=True):
                 self.call("PostModelRequest", status="completed")
@@ -240,7 +231,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.call("Stop", stop_hook_active=True), {})
         out = self.call("Stop", stop_hook_active=False, last_assistant_message="PRIVATE")
         self.assertEqual(out["decision"],"block")
-        self.assertIn("RGQA",out["reason"])
+        self.assertIn("RGFP",out["reason"])
         self.assertEqual(self.call("Stop"), {})
         data=json.dumps(out)+"\n".join(self.h.db.iterdump())
         self.assertNotIn("SECRET-WRITE", data)
@@ -256,7 +247,7 @@ class Recovery(unittest.TestCase):
 
     def test_timeout_recheck(self):
         self.compact()
-        self.qa()
+        self.renew_audio()
         with self.h.db:
             self.h.db.execute("UPDATE fp SET verdict='testing',n=3")
             self.h.db.execute("UPDATE segments SET testing_at=?", (self.clock,))
@@ -283,9 +274,6 @@ class Receipts(unittest.TestCase):
         self.assertEqual(h.check(),24)
         h.hook("PreToolUse",tool_name="apply_patch")
         h.hook("PreModelRequest")
-        seed = h.db.execute("SELECT seed FROM turns").fetchone()[0]
-        h.hook("PreToolUse",tool_name="Bash",
-               tool_input={"command":"Write-Output 'RGQA-"+d.challenge(seed)[1]+"'"})
         self.assertEqual(h.check(),24)
         h.hook("PreModelRequest")
         h.hook("PreToolUse",tool_name="apply_patch")
@@ -335,11 +323,11 @@ class Migration(unittest.TestCase):
             for name in ("PostCompact","Stop"):
                 self.assertEqual(slots[name],1)
                 self.assertEqual(json.loads(new)["hooks"][name],[extra]+existing[name])
-            for version in ("1.6.0","1.6.1",hook_setup.VERSION):
+            for version in ("1.6.0","1.6.1","1.7.0",hook_setup.VERSION):
                 with self.subTest(version=version):
                     previous=json.loads(new)
                     prior=slots.copy()
-                    if version!="1.7.0":
+                    if version in ("1.6.0","1.6.1"):
                         del previous["hooks"]["SubagentStop"]
                         del prior["SubagentStop"]
                     data=json.dumps(previous).encode()

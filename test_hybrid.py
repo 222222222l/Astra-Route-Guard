@@ -21,6 +21,7 @@ class Hybrid(unittest.TestCase):
         self.file=root/"sessions"/("rollout-"+self.sid+".jsonl")
         self.file.parent.mkdir()
         self.context("persistent")
+        self.audio=self.enterContext(patch.object(d,"engine",return_value={"audio":"accepted"}))
 
     def context(self,effort,turn=None):
         payload=dict(turn_id=turn or self.tid,model=d.TARGET,effort=effort)
@@ -40,11 +41,10 @@ class Hybrid(unittest.TestCase):
         r=self.db.execute("select * from "+table).fetchone()
         return dict(r) if r else None
 
-    def question(self,prompt="test"):
+    def question(self,prompt="【关键】【指纹】test"):
         out=self.call("UserPromptSubmit",prompt=prompt)
         assert "RGFP1" in out["hookSpecificOutput"]["additionalContext"]
-        seed=self.row("turns")["seed"]
-        self.tool("Write-Output 'RGQA-"+d.challenge(seed)[1]+"'")
+        assert self.row("audio_checks")["status"]=="accepted"
 
     def reply(self,n):
         return self.tool("Write-Output 'RGFP"+str(n)+" "+" ".join([str(n)]*300)+"'")
@@ -61,11 +61,11 @@ class Hybrid(unittest.TestCase):
 
     def verdict(self):
         return v.decide(dict(effort="persistent",model=d.TARGET,active=True),
-                        self.row("turns"),True,self.row("fp"),True)[0]
+                        self.row("turns"),True,self.row("fp"),True,audio=self.row("audio_checks"))[0]
 
     def test_auto(self):
         self.question()
-        self.assertEqual(self.row("fp")["trigger"],"persistent")
+        self.assertEqual(self.row("fp")["trigger"],"marked")
         self.assertEqual(self.verdict(),28)
         self.probe(d.TARGET,"not_triggered")
         self.assertEqual(self.verdict(),24)
@@ -104,16 +104,20 @@ class Hybrid(unittest.TestCase):
         self.probe(d.TARGET,"not_triggered")
         self.tool("Write-Output 'OK'")
         info=dict(effort="xhigh",model=d.TARGET,active=True)
-        self.assertEqual(v.decide(info,self.row("turns"),True,self.row("fp"),True,True)[0],29)
+        self.assertEqual(v.decide(info,self.row("turns"),True,self.row("fp"),True,True,audio=self.row("audio_checks"))[0],29)
 
     def test_auto_verifier(self):
-        self.question()
-        self.probe(d.TARGET,"not_triggered")
+        out=self.call("UserPromptSubmit",prompt="regular")
+        self.assertNotIn("hookSpecificOutput",out)
+        self.assertIsNone(self.row("fp"))
+        self.assertEqual(self.row("audio_checks")["trigger"],"persistent")
         self.tool("Write-Output 'OK'")
         info=dict(effort="persistent",model=d.TARGET,active=True)
-        self.assertEqual(v.decide(info,self.row("turns"),True,self.row("fp"),False,True)[0],0)
+        self.assertEqual(v.decide(info,self.row("turns"),True,None,False,True,audio=self.row("audio_checks"))[0],0)
         info["effort"]="xhigh"
-        self.assertEqual(v.decide(info,self.row("turns"),True,self.row("fp"),False,True)[0],29)
+        self.assertEqual(v.decide(info,self.row("turns"),True,None,False,True,audio=self.row("audio_checks"))[0],29)
+        self.audio.assert_called_once()
+        self.assertIsNone(self.audio.call_args.args[0])
 
     def test_xhigh(self):
         self.context("xhigh")
@@ -121,11 +125,12 @@ class Hybrid(unittest.TestCase):
         self.assertIsNone(self.row("fp"))
         self.assertFalse(self.row("turns")["critical"])
 
-    def test_manual_qa(self):
+    def test_manual_audio(self):
         self.context("xhigh")
         self.call("UserPromptSubmit",prompt="【关键】test")
         self.assertIsNone(self.row("fp"))
         self.assertTrue(self.row("turns")["critical"])
+        self.assertEqual(self.row("audio_checks")["trigger"],"marked")
         self.assertEqual(self.verdict(),27)
 
     def test_wrong_turn(self):
@@ -133,9 +138,10 @@ class Hybrid(unittest.TestCase):
         self.call("UserPromptSubmit",prompt="test")
         self.assertIsNone(self.row("fp"))
         self.context("persistent")
+        self.audio=self.enterContext(patch.object(d,"engine",return_value={"audio":"accepted"}))
         denied=self.tool("Write-Output 'premature'")
         self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"],"deny")
-        self.assertEqual(self.row("fp")["trigger"],"persistent")
+        self.assertEqual(self.row("audio_checks")["trigger"],"persistent")
 
     def test_wrong_thread(self):
         self.call("UserPromptSubmit",session_id="3"*36,thread_id="3"*36,prompt="test")
