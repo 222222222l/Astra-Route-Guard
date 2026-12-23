@@ -5,6 +5,7 @@ import guard
 from v13 import desktop_guard as dg
 from v13.engine.codex_provider import binding
 
+VERSION="1.6.1"
 HERE=Path(__file__).resolve().parent
 SOURCE=HERE/"v13/desktop_guard.py"
 APP=guard.BASE/"desktop"
@@ -35,7 +36,7 @@ class Client:
             if old is None: os.environ.pop("CODEX_HOME",None)
             else: os.environ["CODEX_HOME"]=old
         try:
-            self.rpc("initialize",{"clientInfo":{"name":"route_guard_setup","version":"1.6.0"}})
+            self.rpc("initialize",{"clientInfo":{"name":"route_guard_setup","version":VERSION}})
             self.ch.send("initialized",{},False)
         except BaseException:
             self.ch.close()
@@ -101,7 +102,7 @@ def merge(home,app,raw,defs):
         raise ValueError("Existing installation paused")
     if meta.exists():
         record=json.loads(meta.read_bytes())
-        if record.get("version") not in (None,"1.5.0","1.6.0") or raw is None or digest(raw)!=record.get("hooks_sha"):
+        if record.get("version") not in (None,"1.5.0","1.6.0",VERSION) or raw is None or digest(raw)!=record.get("hooks_sha"):
             raise ValueError("Different installation or modified hooks. Kept intact.")
         old=installed_script(app)
         if record.get("version") is None:
@@ -118,7 +119,7 @@ def merge(home,app,raw,defs):
             if record["script_sha"]!=digest(old.read_bytes()):raise ValueError("Changed hook script")
             slots=record["slots"]
         expected=set(defs)
-        if record.get("version")!="1.6.0":
+        if record.get("version") in (None,"1.5.0"):
             expected-= {"PostCompact","Stop"}
         if set(slots)!=expected:
             raise ValueError("Incomplete hook inventory")
@@ -196,7 +197,7 @@ def install(home,app,cli,cwd):
             client.close()
         if tomllib.loads(config.read_text(encoding="utf-8-sig"))!=expected or read(path)!=new:
             raise RuntimeError("Unexpected config change")
-        receipt=dict(version="1.6.0",script=script.name,script_sha=digest(src),slots=slots,
+        receipt=dict(version=VERSION,script=script.name,script_sha=digest(src),slots=slots,
                      hooks_sha=digest(new),binding=pin,source=source)
         replace(meta,json.dumps(receipt).encode())
         check(home,app,cli,cwd)

@@ -15,6 +15,12 @@ import synthetic as guard
 MODEL=guard.MODEL
 SECOND="gpt-6.2-astra"
 MAX_BYTES=2*1024*1024
+# Exact CLI builds checked against native Responses requests in desktop_fixture.
+# Do not assume new releases or adjacent prereleases use the same encoding.
+PERSISTENT_WIRE_EFFORT = {
+    "0.179.0": "disabled",
+    "0.180.0-alpha.5": "disabled",
+}
 
 class Stop(Exception):
     """Only machine-readable reasons may leave the client."""
@@ -111,10 +117,8 @@ class Gateway:
         self.effort=desktop["effort"] if desktop else os.environ.get("ASTRA_EFFORT","persistent")
         if self.effort not in ("default","low","medium","high","xhigh","max","persistent"):
             raise Stop("invalid_effort")
-        # Codex 0.179.0 maps local Persistent to "disabled" on the Responses wire.
-        # New/unknown versions do not inherit that private encoding for a transport test.
         if desktop and self.effort=="persistent":
-            self.effort="disabled" if desktop.get("version")=="0.179.0" else "default"
+            self.effort=PERSISTENT_WIRE_EFFORT.get(desktop.get("version"),"default")
         self.session=desktop["session"] if desktop else session or os.environ.get("ASTRA_SESSION_ID") or str(uuid.uuid4())
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",self.session):raise Stop("invalid_session")
         key=desktop["key"] if desktop else os.environ.get("ASTRA_API_KEY","")

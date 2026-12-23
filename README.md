@@ -1,17 +1,19 @@
-# Astra Route Guard 1.6
+# Astra Route Guard 1.6.1
 
 **使用 Windows Codex 桌面端和公司 Sub2API 时，安装一次即可。** 日常直接在原来的聊天窗口提交工作。无需另开程序、执行预检、复制 API Key 或设置 `ASTRA_*`。默认只在 GPT-6.3 Astra + Persistent 的本地主回合自动做全套检查。
 
 ## 桌面端快速安装
 
-1. 先确认公司允许使用本工具和用户级钩子。使用日常运行 Codex 的 Windows 用户，确保 Codex 已能通过公司网关正常工作。准备 Python 3.11 或更新版，1.5 的 Windows 基线为 Python 3.12 和 Codex 桌面内核 0.179.0。1.6 的压缩联调见下文。
+1. 先确认公司允许使用本工具和用户级钩子。使用日常运行 Codex 的 Windows 用户，确保 Codex 已能通过公司网关正常工作。准备 Python 3.11 或更新版，本版在 Windows、Python 3.12 及桌面内核 0.179.0、0.180.0-alpha.5 上进行本地回环测试。
 2. 下载私有仓库的 ZIP 并完整解压，或更新本地仓库。双击 **`Install-Desktop.cmd`**。脚本会在用户目录建立独立 Python 环境，使用本机 pip 来源安装依赖，运行离线网关自检，查找桌面内置 codex.exe，登记并核对六个钩子的信任摘要。全程不需要个人 ChatGPT 登录。
 3. 安装结果应有六项 `trusted`。`Audio configuration` 可能为 `env`、`inline` 或 `api_file`，仅表示识别到了对应配置形式。`unavailable` 表示独立音频复核没有可安全使用的配置。安装不测试真实密钥，也不发起在线推理。
 4. 完全退出 Codex 后重新打开。选择 **GPT-6.3 Astra + Persistent**。在任意本地项目里直接提交需要使用工具的任务。首次可发送「只执行一次 Write-Output 'CHECK_OK' 并报告是否通过本轮保护，不修改项目」。需要正式证据时请参阅下方回合核验方法。
 
-### 1.6 升级与无人值守续跑
+### 1.6.1 升级与无人值守续跑
 
-从 1.5 升级时，先结束当前工作并完全退出 Codex，再运行新版 `Install-Desktop.cmd`。只拉取仓库不会更新已安装的副本。安装器保留原钩子的位置，追加本工具自己的 `PostCompact` 和 `Stop`。如果用户钩子已手动改动，先检查现有配置，安装器不会强行覆盖。确认六项信任后，重新打开 Codex 开始新任务。
+**从 1.6.0 或 1.5 升级**。等当前工作结束后完全退出 Codex，更新本地仓库或解压最新 ZIP，再运行 `Install-Desktop.cmd`。安装器会更新已安装的脚本、引擎和信任摘要。1.6.0 已有的六个钩子原位更新，从 1.5 升级时补上 `PostCompact` 和 `Stop`。如手动编辑过用户钩子，先核对现有配置。确认六项均为 `trusted`，且 `%LOCALAPPDATA%\CodexRouteGuard\desktop\install.json` 的 `version` 为 `1.6.1` 后，重新打开 Codex。
+
+1.6.1 修复了新版桌面内核上独立音频复核漏传推理档位的问题。更新仅涉及公司网关的附加复核，正常开发请求仍由 Codex 发送。安装时的离线自检也覆盖了这个映射。
 
 **压缩完成后，旧放行立即失效。** 已受保护的本地主回合收到 [PostCompact](https://learn.chatgpt.com/docs/hooks#postcompact) 时换题，清除已收的数字、旧评分和工具放行状态。仅发起压缩请求不会触发重检。自动和手动压缩共用规则。压缩进入新回合时沿用新回合的原始检查。普通监测和子代理不会继承主回合的结论。
 
@@ -36,7 +38,7 @@
 - 仅在首选为 6.2 Astra 或 6.2 Sol 时，独立发送一条合成音频复核。按安装时绑定的用户级 Responses 配置获取地址和认证方式，对照本次会话元数据。复用本次主会话的 `session-id`、`thread-id` 和 `prompt_cache_key`。不会复制开发任务正文、登录 Cookie 或个人会话令牌。即使音频被接受，仍按证据冲突拦截。
 - 首次压缩前保留 1.5 的严格规则，交卷后请求失败、重试或线程变化会停止受支持工具。首次压缩后按上表处理。工具不会重放已执行的修改，不能追回已发出或未受钩子覆盖的请求。
 - [Sub2API 的会话调度代码](https://github.com/Wei-Shaw/sub2api/blob/main/backend/internal/service/openai_gateway_scheduling.go#L123-L152)说明了会话提示的来源。不同部署的入口代理、粘性缓存、账号失效、配额或内部故障转移都可能改变分配。若能联系管理员，请让入口保留这些字段，确认同一 API 密钥和组的会话粘性，并在关键操作中按会话对照脱敏后的上游账号标识。更严格的保证需要网关在原账号不可用时返回失败，禁止在内部静默切换。
-- 本机 0.179.0 在请求中把 `persistent` 编码成 `disabled`，见 [Codex 对应版本源码](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs#L34-L37)。本版独立音频请求也沿用该映射。其他版本未确认映射时，音频探测省略 Persistent 档位，正常任务的推理参数由 Codex 自己控制。这个字符串不能用来判定是否降级。
+- 回环服务实测 0.179.0 和 0.180.0-alpha.5 均把 `persistent` 编码成 `reasoning.effort="disabled"`。早期版本的实现见 [Codex 对应版本源码](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs#L34-L37)。独立音频复核按当前会话元数据中的 `cli_version` 精确匹配这两个版本。其他版本或版本缺失时，Persistent 音频复核省略该字段，不推测相邻版本的行为。该编码本身不能证明降级或账号分配。
 
 ### 支持的公司配置
 
@@ -142,7 +144,7 @@ $cli = 'C:\path\to\codex.exe'
 & $py -X utf8 -B desktop_fixture.py $cli --compact-only
 ```
 
-第二条包含两组 Sub2API 模拟网关测试，比较工作请求和探测请求的三个会话字段、凭据及推理参数。样本均来自公开留出集。该测试使用本地模拟服务和临时 CODEX_HOME，需要 Windows 与匹配版本的 Codex 核心。仓库保留了原版个人 CLI 工具 `guard.py`、`managed.py` 和菜单，个人 CLI 需要独立安装与 ChatGPT 登录。公司 API 预检和仓库版桌面音频复核均不调用这些个人 CLI 入口。
+第二条包含两组 Sub2API 模拟网关测试，比较工作请求和探测请求的三个会话字段、凭据及推理参数。核对 `pool62` 输出中任务和音频的 `effort` 是否一致，`pool63` 应没有音频请求。样本均来自公开留出集。该测试使用本地模拟服务和临时 CODEX_HOME，需要 Windows 与匹配版本的 Codex 核心。仓库保留了原版个人 CLI 工具 `guard.py`、`managed.py` 和菜单，个人 CLI 需要独立安装与 ChatGPT 登录。公司 API 预检和仓库版桌面音频复核均不调用这些个人 CLI 入口。
 
 第三条在临时目录用本机 Codex 与回环模拟网关触发一次真正的自动压缩，模拟业务工具先被拦截、模型试图结束、Stop 提示续做、6.2 样本与音频冲突、两组 6.3 样本恢复，最后核对后续工具钩子放行。该用例用显式关键指纹标记和 xhigh，便于在没有 Persistent 的内核上复现。Persistent 自动识别另由单元测试和第二条 Windows 测试覆盖。联调衡量钩子行为，模型回复来自预置样本。
 

@@ -157,8 +157,9 @@ stream_max_retries=0
                 assert all(x[:4]==(tid,tid,tid,True) for x in server.captures), "different session or authorization"
                 native={x[-1] for x in server.captures if not x[4]}
                 assert len(native)==1
-                print("wire effort",native)
-                if native=={"disabled"}:assert all(x[-1]=="disabled" for x in server.captures)
+                audio_efforts=[x[-1] for x in server.captures if x[4]]
+                print("wire effort",native,"audio effort",audio_efforts)
+                assert all(e in native for e in audio_efforts), "audio effort differs from native task"
                 audios=sum(x[4] for x in server.captures)
                 fp=db.execute("select trigger,n,verdict,audio from fp").fetchone()
                 print("matched session-id/thread-id/cache key/credential",len(server.captures),"audio",audios,"fp",fp)

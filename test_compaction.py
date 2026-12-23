@@ -335,8 +335,10 @@ class Migration(unittest.TestCase):
             for name in ("PostCompact","Stop"):
                 self.assertEqual(slots[name],1)
                 self.assertEqual(json.loads(new)["hooks"][name],[extra]+existing[name])
-            record("1.6.0",slots,new)
-            self.assertEqual(hook_setup.merge(root,root,new,existing),(new,slots))
+            for version in ("1.6.0",hook_setup.VERSION):
+                with self.subTest(version=version):
+                    record(version,slots,new)
+                    self.assertEqual(hook_setup.merge(root,root,new,existing),(new,slots))
             with self.assertRaises(ValueError):
                 hook_setup.merge(root,root,raw,existing)
 

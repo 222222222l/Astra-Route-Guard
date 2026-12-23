@@ -90,7 +90,7 @@ def mismatch(thread,turn,start):
 
 PROVIDER_PIN = ""
 ENGINE_DIR = "engine"
-ENGINE_DIGEST = "6980e9f011f71b19fd3dfe5edd0eb2cd2d722a9c26235777b3668f6a667e61f9"
+ENGINE_DIGEST = "d340902ecc1b7a20e8c9af762e1be5502b24fbe1faae786afc6e4776c48817e2"
 
 
 def current_metadata(p):

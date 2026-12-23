@@ -62,10 +62,22 @@ wire_api="responses"
         self.assertEqual(json.loads(request.content)["prompt_cache_key"],"1"*36)
         self.assertEqual(json.loads(request.content)["reasoning"]["effort"],"disabled")
 
-    def test_unknown_release_avoids_guessing_wire_effort(self):
-        self.context["version"]="other"
+    def test_desktop_alpha_persistent_matches_native_audio_effort(self):
+        self.context["version"]="0.180.0-alpha.5"
         self.assertEqual(self.audio(),"accepted")
-        self.assertNotIn("reasoning",json.loads(self.calls[0].content))
+        self.assertEqual(json.loads(self.calls[0].content).get("reasoning"),{"effort":"disabled"})
+
+    def test_unknown_release_avoids_guessing_wire_effort(self):
+        for version in (None,"other","0.180.0","0.180.0-alpha.50"):
+            with self.subTest(version=version):
+                self.context["version"]=version
+                self.assertEqual(self.audio(),"accepted")
+                self.assertNotIn("reasoning",json.loads(self.calls[-1].content))
+
+    def test_non_persistent_effort_unchanged(self):
+        self.context.update(version="0.180.0-alpha.5",effort="xhigh")
+        self.assertEqual(self.audio(),"accepted")
+        self.assertEqual(json.loads(self.calls[0].content)["reasoning"],{"effort":"xhigh"})
 
     def test_file_api_key(self):
         self.configure('requires_openai_auth=true')

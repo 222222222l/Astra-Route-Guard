@@ -17,7 +17,7 @@ def main():
     args=ap.parse_args()
     if args.self_test:
         import unittest
-        suite=unittest.defaultTestLoader.loadTestsFromName("test_gateway")
+        suite=unittest.defaultTestLoader.loadTestsFromNames(["test_gateway","test_provider"])
         return 0 if unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful() else 2
     try:
         import gateway
