@@ -82,6 +82,9 @@ def resolve(context):
     sid=context.get("session")
     if not isinstance(sid,str) or not re.fullmatch(r"[0-9a-fA-F-]{32,36}",sid):
         raise Unavailable("no_session")
+    thread=context.get("thread",sid)
+    if not isinstance(thread,str) or not re.fullmatch(r"[0-9a-fA-F-]{32,36}",thread):
+        raise Unavailable("no_thread")
     home=Path(os.environ.get("CODEX_HOME") or Path.home()/".codex").resolve(strict=True)
     pin,name,url,method,entry=route(home)
     if pin!=context["pin"] or name!=context["provider"]:
@@ -99,7 +102,7 @@ def resolve(context):
         key=auth.get("OPENAI_API_KEY")
     if not isinstance(key,str) or not key.strip() or re.search(r"\s",key):
         raise Unavailable("no_api_key")
-    return {"base":url,"key":key,"session":sid,"version":context.get("version"),"effort":context.get("effort") or "default"}
+    return {"base":url,"key":key,"session":sid,"thread":thread,"version":context.get("version"),"effort":context.get("effort") or "default"}
 
 
 def audio(context,transport=None):

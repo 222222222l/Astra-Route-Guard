@@ -17,7 +17,7 @@ DB = HOME / "turns.sqlite"
 # LOG is used only to match diagnostic warnings. current_effort uses the
 # current thread's turn_context metadata separately, never a user's message.
 LOG = Path(os.getenv("CODEX_HOME") or Path.home()/".codex").resolve() / "logs_2.sqlite"
-EVENTS = ("UserPromptSubmit","PreModelRequest","PostModelRequest","PreToolUse","PostCompact","Stop")
+EVENTS = ("UserPromptSubmit","PreModelRequest","PostModelRequest","PreToolUse","PostCompact","Stop","SubagentStop")
 DENIED = "Route Guard 已拦截本回合的工具。请停止操作，检查改动和模型设置，另开一轮复核。"
 
 
@@ -90,15 +90,15 @@ def mismatch(thread,turn,start):
 
 PROVIDER_PIN = ""
 ENGINE_DIR = "engine"
-ENGINE_DIGEST = "d340902ecc1b7a20e8c9af762e1be5502b24fbe1faae786afc6e4776c48817e2"
+ENGINE_DIGEST = "16ceea9e3e6b5e5544956679a43a71142e5210f54a327a08eae0c2e30ffcc1f7"
 
 
 def current_metadata(p):
     # Only the active turn is relevant. Never infer it from preferences or a previous turn.
-    if p.get("model")!=TARGET or p.get("agent_id"):
+    if p.get("model")!=TARGET:
         return None
     tid=p.get("turn_id")
-    sid=p.get("thread_id") or p.get("session_id")
+    sid=p.get("agent_id") or p.get("thread_id") or p.get("session_id")
     if not all(isinstance(i,str) and re.fullmatch("[0-9a-fA-F-]{32,36}",i) for i in (tid,sid)):
         return None
     try:
@@ -168,8 +168,12 @@ def engine(samples,context=None):
 
 
 # Installed as one isolated, digest-pinned file. These tables are additive so
-# existing 1.5 turn/fp rows retain their meaning until a real PostCompact.
+# existing turn/fp rows retain their meaning until a real recovery event.
 BACKOFF = (2, 5)
+NETWORK_WINDOW = 120
+NETWORK_DELAYS = (2, 20, 45)
+NETWORK_PER_TURN = 6
+NETWORK_WITHOUT_PROGRESS = 3
 SCORING_LEASE = 95  # worker timeout is 83s
 RESUME = ("复核通过后，先核对工作区、任务进度和已有回执，只续做未完成部分。"
           "不重放已执行或结果不明的写入，不改变原任务授权范围。")
@@ -186,12 +190,66 @@ def store_row(db, table, values):
     db.execute(f"UPDATE {table} SET {assignments} WHERE key=:key", values)
 
 
+def network_event(db, s, fp, seg, failed):
+    """Coalesce an interrupted request and its retries until QA starts again."""
+    key = s["key"]
+    db.execute("INSERT OR IGNORE INTO network_recovery(key) VALUES(?)", (key,))
+    net = dict(db.execute("SELECT * FROM network_recovery WHERE key=?", (key,)).fetchone())
+    pending = net["consecutive"] > 0 and not s["passed"]
+    # A failed Post plus the next Pre/finished retry is one disturbance.
+    if pending and not failed:
+        return
+    if not pending and (net["rechecks"] >= NETWORK_PER_TURN or
+                        net["consecutive"] >= NETWORK_WITHOUT_PROGRESS):
+        s["reason"] = "network_limit"
+        return
+    now = time.time()
+    recent = [t for t in json.loads(net["recent"]) if 0 <= now-t < NETWORK_WINDOW]
+    recent = (recent + [now])[-len(NETWORK_DELAYS):]
+    net["recent"] = json.dumps(recent)
+    delay = NETWORK_DELAYS[len(recent)-1]
+    net["pauses"] += int(len(recent) > 1)
+    if pending:
+        # More failures before the next answer extend the quiet period only.
+        net["merged"] += 1
+    else:
+        net["rechecks"] += 1
+        net["consecutive"] += 1
+        renew(db, s, fp, seg, "sampling_retry")
+    store_row(db, "network_recovery", net)
+    db.execute("UPDATE segments SET retry_after=max(retry_after,?) WHERE key=?", (now+delay,key))
+
+
+def request_failure(error):
+    """Explicit refusal, policy, access and model errors take precedence over transport text."""
+    if "audio input is not supported by this model" in error or "does not support audio input" in error:
+        return "audio_rejected"
+    if any(t in error for t in ("model/rerouted", "model rerouted", "server reported model")):
+        return "reported_mismatch"
+    if any(t in error for t in ("rate limit","rate_limit","ratelimit","quota","policy","unauthorized",
+                                "authentication","forbidden","permission denied","usage limit","invalid api key",
+                                "account verification","safety")) or re.search(r"\b(401|403|429)\b",error):
+        return "access_or_limit"
+    if any(t in error for t in ("timeout","timed out","deadline exceeded","connection reset","stream disconnected",
+                                "connection closed","connection refused","connection aborted",
+                                "connection failed","connection lost","broken pipe","error sending request",
+                                "network is unreachable","network error","unexpected eof","stream ended",
+                                "stream closed","websocket disconnected","streamdisconnected",
+                                "connectionfailed","连接超时","请求超时","连接中断","连接重置","连接断开")) or \
+            re.search(r"\b(408|502|503|504)\b",error):
+        return "sampling_retry"
+    return "unclassified_failure"
+
+
 def renew(db, s, fp, seg, issue=None):
     """Invalidate the old grant atomically. Never clear a terminal reason."""
     if s["reason"]:
         return False
-    if issue:
-        if not seg or seg["retries"] >= len(BACKOFF):
+    if not seg:
+        db.execute("INSERT INTO segments(key) VALUES(?)", (s["key"],))
+        seg = segment(db, s["key"])
+    if issue and issue != "sampling_retry":
+        if seg["retries"] >= len(BACKOFF):
             return False
         seg["retry_after"] = time.time() + BACKOFF[seg["retries"]]
         seg["retries"] += 1
@@ -199,13 +257,13 @@ def renew(db, s, fp, seg, issue=None):
         if issue != "confirm_again":
             seg["last_issue"] = issue
     else:
-        if not seg:
-            db.execute("INSERT INTO segments(key) VALUES(?)", (s["key"],))
-            seg = segment(db, s["key"])
-        seg["completed"] += 1
+        if issue is None:
+            seg["completed"] += 1
         # A second compaction during recovery must not refill the retry budget.
         if s["passed"] == 2:
             seg.update(retries=0, retry_after=0, confirmations=1, nudged=0, last_issue="")
+        if issue == "sampling_retry":
+            seg["last_issue"] = issue
     seg.update(revision=seg["revision"]+1, start_requests=s["requests"],
                start_tools=s["tool_checks"], start_blocks=s["blocks"],
                prompts=0, testing_at=0)
@@ -222,7 +280,9 @@ def renew(db, s, fp, seg, issue=None):
 def instructions(db, s):
     fp = db.execute("SELECT * FROM fp WHERE key=?", (s["key"],)).fetchone()
     qa = challenge(s["seed"])[0] if not s["passed"] else ""
-    return "压缩后核验尚未通过。仅按最新题目复核，不重复业务命令。" + qa + (fp_question(fp) if fp else "") + RESUME
+    net = db.execute("SELECT consecutive FROM network_recovery WHERE key=?", (s["key"],)).fetchone()
+    prefix = "网络中断或重试后，旧检查已失效。" if net and net[0] else "压缩后核验尚未通过。"
+    return prefix + "仅按最新题目复核，不重复业务命令。" + qa + (fp_question(fp) if fp else "") + RESUME
 
 
 def retry_message(db, s, seg):
@@ -239,7 +299,8 @@ def score_gate(p, db, s, seg, answers):
     db.commit()  # No lock during local scoring or the conditional audio call.
     try:
         meta=current_metadata(p) or {}
-        context=dict(session=p.get("session_id"),cwd=p.get("cwd"),pin=PROVIDER_PIN,
+        context=dict(session=p.get("session_id"),thread=p.get("agent_id") or p.get("session_id"),
+                     cwd=p.get("cwd"),pin=PROVIDER_PIN,
                      provider=meta.get("provider"),effort=meta.get("effort"),version=meta.get("version"))
         result=engine(answers,context)
     except Exception:
@@ -260,7 +321,7 @@ def score_gate(p, db, s, seg, answers):
                (verdict,audio,pred,result["confidence"],key))
     if seg:
         db.execute("UPDATE segments SET testing_at=0 WHERE key=?", (key,))
-    if mismatch(p["session_id"], p["turn_id"], s["created"]):
+    if mismatch(p.get("agent_id") or p["session_id"], p["turn_id"], s["created"]):
         s["reason"] = "reported_mismatch"
         return block("PreToolUse", DENIED)
     if verdict == "consistent" and pred == TARGET and audio == "not_triggered":
@@ -269,7 +330,10 @@ def score_gate(p, db, s, seg, answers):
             if renew(db, s, fp, seg, "confirm_again"):
                 return block("PreToolUse", "首次恢复命中，仍需独立确认。" + retry_message(db, s, seg))
         else:
-            return {"systemMessage":"Route Guard · 三条指纹整体与 6.3 最接近，未验证后台身份。"+(RESUME if seg else "")}
+            out={"systemMessage":"Route Guard · 三条指纹整体与 6.3 最接近，未验证后台身份。"}
+            if seg:
+                out["hookSpecificOutput"]={"hookEventName":"PreToolUse","additionalContext":RESUME}
+            return out
     # Never retry an explicit rejection, reroute, provider/binding problem or
     # positive evidence of another configured model. A conflicting classifier
     # needs TWO consecutive clean groups, never a best-of-N pass.
@@ -328,13 +392,17 @@ def fp_gate(p, db, s, fp, seg):
 
 def run(p,db):
     event = p.get("hook_event_name")
-    if event not in EVENTS or (event in ("PostCompact","Stop") and p.get("agent_id")):
+    child=p.get("agent_id")
+    if event not in EVENTS or (event=="Stop" and child) or (event=="SubagentStop" and not child):
         return {}
     sid,tid = p.get("session_id",""),p.get("turn_id","")
-    key = fingerprint(sid,tid)
+    # ThreadSpawn can share its parent's session id. Never share tool grants.
+    thread=child or sid
+    key = fingerprint(thread,tid)
     mod = p.get("model","")
     is_target = mod == TARGET
-    critical = event == "UserPromptSubmit" and marked(p.get("prompt"))
+    prompt=p.get("prompt") or ""
+    critical = event == "UserPromptSubmit" and (prompt.lstrip().startswith("【关键】") if child else marked(prompt))
     if not sid or not tid:
         if event=="PostCompact" and is_target:
             return {"continue":False,"stopReason":"Route Guard 缺少回合标识，无法重检。"}
@@ -356,26 +424,32 @@ def run(p,db):
         retry_after REAL DEFAULT 0, confirmations INTEGER DEFAULT 1, nudged INTEGER DEFAULT 0,
         start_requests INTEGER DEFAULT 0, start_tools INTEGER DEFAULT 0, start_blocks INTEGER DEFAULT 0,
         prompts INTEGER DEFAULT 0, testing_at REAL DEFAULT 0)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS network_recovery (
+        key TEXT PRIMARY KEY, rechecks INTEGER DEFAULT 0, consecutive INTEGER DEFAULT 0,
+        pauses INTEGER DEFAULT 0, merged INTEGER DEFAULT 0, recent TEXT DEFAULT '[]')""")
     trigger=None
-    if not fp and is_target and not p.get("agent_id"):
-        if event=="UserPromptSubmit" and dual(p.get("prompt")):
+    if not fp and is_target:
+        if child and event=="UserPromptSubmit" and re.match(r"^\s*【关键】\s*【指纹】",prompt):
+            trigger="child_marked"
+        elif not child and event=="UserPromptSubmit" and dual(prompt):
             trigger="marked"
-        elif event in ("UserPromptSubmit","PreModelRequest","PreToolUse") and current_effort(p)=="persistent":
+        elif not child and event in ("UserPromptSubmit","PreModelRequest","PreToolUse") and current_effort(p)=="persistent":
             trigger="persistent"
     critical = critical or bool(fp) or bool(trigger)
     # Codex v0.179 batches diagnostic writes for up to 10 seconds. Only at
     # the first real critical tool boundary, give earlier warnings time to
     # arrive. Never hold a transaction or delay ordinary tools during this.
-    if event=="PreToolUse":
-        # Only the next tool waits. Never hold SQLite across backoff.
+    if event=="PreToolUse" or (event in ("Stop","SubagentStop") and not p.get("stop_hook_active")):
+        # Model hooks are diagnostic only. Wait at a gate, outside the transaction.
         delay = (segment(db, key) or {}).get("retry_after", 0) - time.time()
-        if delay > 0:
-            time.sleep(min(delay, max(BACKOFF)))
+        if delay > 0 and not db.execute("SELECT 1 FROM turns WHERE key=? AND reason!=''", (key,)).fetchone():
+            time.sleep(min(delay, max(NETWORK_DELAYS)))
+    if event=="PreToolUse":
         prior=db.execute("SELECT * FROM turns WHERE key=?",(key,)).fetchone()
         if (not fp or fp["verdict"]=="consistent") and prior and prior["critical"] and prior["passed"]==1 and not prior["reason"] and is_target:
             until=time.monotonic()+10.3
             while time.monotonic()<until and LOG.is_file():
-                if mismatch(sid,tid,prior["created"]):
+                if mismatch(thread,tid,prior["created"]):
                     break
                 time.sleep(.4)
     db.execute("BEGIN IMMEDIATE")
@@ -383,6 +457,7 @@ def run(p,db):
         db.execute("DELETE FROM turns WHERE touched < ?",(now-14*86400,))
         db.execute("DELETE FROM fp WHERE key NOT IN (SELECT key FROM turns)")
         db.execute("DELETE FROM segments WHERE key NOT IN (SELECT key FROM turns)")
+        db.execute("DELETE FROM network_recovery WHERE key NOT IN (SELECT key FROM turns)")
         db.execute("""UPDATE fp SET answers='[]',verdict='expired'
             WHERE verdict IN ('pending','testing') AND key IN (SELECT key FROM turns WHERE touched < ?)""",(now-86400,))
     if trigger:
@@ -392,7 +467,7 @@ def run(p,db):
     fp=db.execute("SELECT * FROM fp WHERE key=?",(key,)).fetchone()
     row = db.execute("SELECT * FROM turns WHERE key=?",(key,)).fetchone()
     seg = segment(db, key)
-    if event in ("PostCompact","Stop") and (not row or not row["critical"]):
+    if event in ("PostCompact","Stop","SubagentStop") and (not row or not row["critical"]):
         return {}
     sample = p.get("kind","sampling") == "sampling"
     if not row and not critical and not (is_target and sample):
@@ -405,12 +480,12 @@ def run(p,db):
     s["touched"]=now
     if critical and not s["critical"]:
         s.update(critical=1, seed=secrets.randbits(52))
-    if event in ("PostCompact", "Stop"):
-        if p.get("thread_id") and p["thread_id"] != sid:
+    if event in ("PostCompact","Stop","SubagentStop"):
+        if p.get("thread_id") and p["thread_id"] != thread:
             s["reason"] = s["reason"] or "affinity_uncertain"
         if mod and not is_target:
             s["reason"] = s["reason"] or "model_mismatch"
-        if not s["reason"] and mismatch(sid,tid,s["created"]):
+        if not s["reason"] and mismatch(thread,tid,s["created"]):
             s["reason"] = "reported_mismatch"
         out = {}
         if event == "PostCompact":
@@ -436,38 +511,39 @@ def run(p,db):
             s["compactions"]+=1
     if event=="PostModelRequest" and sample and p.get("status")=="failed":
         s["failed_requests"]+=1
-        err=str(p.get("error") or "").lower()
-        if "audio input is not supported by this model" in err or "does not support audio input" in err:
+        if not s["critical"] and request_failure(str(p.get("error") or "").lower())=="audio_rejected":
             s["reason"] = s["reason"] or "audio_rejected"
-        elif seg and any(t in err for t in ("rate limit","rate_limit","quota","policy","unauthorized",
-                                            "authentication","forbidden","401","403","429")):
-            s["reason"] = s["reason"] or "access_or_limit"
-    if fp and sample and not s["reason"] and event in ("PreModelRequest","PostModelRequest"):
-        changed = p.get("thread_id") and p["thread_id"] != sid
+    if s["critical"] and sample and not s["reason"] and event in ("PreModelRequest","PostModelRequest"):
+        changed = p.get("thread_id") and p["thread_id"] != thread
         if changed:
             s["reason"] = "affinity_uncertain"
-        elif s["passed"] and ((p.get("attempt_number") or 1)>1 or p.get("status")=="failed"):
-            # One failed sampling call and its automatic retries invalidate
-            # only one grant. A new challenge must pass before working again.
-            error = str(p.get("error") or "").lower()
-            transient = (p.get("status") != "failed" or
-                         any(t in error for t in ("timeout","timed out","connection reset","stream disconnected")))
-            if not (seg and transient and renew(db, s, fp, seg, "sampling_retry")):
-                s["reason"]="affinity_uncertain"
+        elif p.get("status")=="cancelled":
+            s["reason"] = "cancelled"
+        elif p.get("status")=="failed" or (p.get("attempt_number") or 1)>1:
+            failed = p.get("status")=="failed"
+            issue = request_failure(str(p.get("error") or "").lower()) if failed else "sampling_retry"
+            if issue == "sampling_retry":
+                network_event(db, s, fp, seg, failed)
+            else:
+                s["reason"] = issue
     if event=="PreToolUse":
         s["tool_checks"]+=1
         if not s["reason"] and seg and seg["retry_after"] > time.time():
             # A parallel hook may have renewed the check during the wait.
             return block(event,"尚在冷却，等待下一次复核。"+instructions(db,s))
-        if s["passed"]==1 and (not fp or fp["verdict"]=="consistent"):
+        if not s["reason"] and s["passed"]==1 and (not fp or fp["verdict"]=="consistent"):
             s["passed"]=2
-    if event in ("PreToolUse","PostModelRequest") and not s["reason"] and mismatch(p.get("thread_id") or sid,tid,s["created"]):
+            db.execute("UPDATE network_recovery SET consecutive=0 WHERE key=?", (key,))
+    if event in ("PreToolUse","PostModelRequest") and not s["reason"] and mismatch(thread,tid,s["created"]):
         s["reason"]="reported_mismatch"
     out={}
     if s["reason"]:
         reason = {"access_or_limit":"检测到权限、政策或额度错误，不自动续跑。",
                   "prompt_limit":"复核提示超过上限。",
-                  "affinity_uncertain":"交卷后检测到请求失败、重试或线程变化，无法确认账号连续性。",
+                  "affinity_uncertain":"检测到线程标识不一致，无法确认账号连续性。",
+                  "network_limit":"网络连续波动，已达到本轮自动复核上限。请等待连接稳定并核对已有操作。",
+                  "unclassified_failure":"请求失败原因无法确认为暂时断连，已暂停自动复核。",
+                  "cancelled":"请求已取消，不自动续做。",
                   "model_mismatch":"当前模型字段与要求的 gpt-6.3-astra 不符。请选回该模型后重新发起。",
                   "reported_mismatch":"本轮出现服务端模型不一致告警。",
                   "audio_rejected":"本轮出现明确音频拒绝。",
@@ -488,6 +564,8 @@ def run(p,db):
                 out={"systemMessage":"Route Guard · 本轮三项答题通过。"}
                 if fp:
                     out["hookSpecificOutput"]={"hookEventName":event,"additionalContext":fp_question(fp)}
+                elif seg:
+                    out["hookSpecificOutput"]={"hookEventName":event,"additionalContext":RESUME}
             elif seg and not (isinstance(cmd,str) and "RGQA" in cmd.upper()):
                 out = block(event, "此工具未执行。" + instructions(db, s))
             else:

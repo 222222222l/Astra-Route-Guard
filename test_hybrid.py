@@ -80,15 +80,17 @@ class Hybrid(unittest.TestCase):
         self.call("PreModelRequest",attempt_number=2)
         out=self.tool("Write-Output 'STOP'")
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"],"deny")
-        self.assertEqual(self.row("turns")["reason"],"affinity_uncertain")
-        self.assertEqual(self.verdict(),21)
+        self.assertEqual(self.row("turns")["reason"],"")
+        self.assertEqual(self.row("network_recovery")["rechecks"],1)
+        self.assertEqual(self.verdict(),28)
 
     def test_failure_during_samples(self):
         self.question()
         self.reply(1)
         self.call("PostModelRequest",status="failed",error="connection reset")
-        self.assertEqual(self.row("turns")["reason"],"affinity_uncertain")
-        self.assertEqual(self.verdict(),21)
+        self.assertEqual(self.row("turns")["reason"],"")
+        self.assertEqual(self.row("fp")["answers"],"[]")
+        self.assertEqual(self.verdict(),28)
 
     def test_changed_thread(self):
         self.question()

@@ -128,7 +128,7 @@ class Gateway:
         self.calls=0
         headers={"Authorization":"Bearer "+key}
         if desktop:
-            headers.update({"session-id":self.session,"thread-id":self.session})
+            headers.update({"session-id":self.session,"thread-id":desktop.get("thread",self.session)})
         else:
             headers["session_id"]=self.session
         self.client=httpx.Client(headers=headers,

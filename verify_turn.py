@@ -1,4 +1,4 @@
-"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.6.
+"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.7.
 No RPCs or additional inference. Never submits a test answer or edits the hook DB.
 """
 import argparse
@@ -86,6 +86,15 @@ def read_segment(db,k):
     return dict(row) if row else None
 
 
+def read_network(db,k):
+    if db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('network_recovery','segments')").fetchone()[0]!=2:
+        return None
+    row=db.execute("""SELECT n.rechecks,n.consecutive,n.pauses,n.merged,s.retry_after,s.revision,
+                             s.last_issue,s.retries AS score_retries,s.nudged
+                      FROM network_recovery n JOIN segments s USING(key) WHERE n.key=?""",(k,)).fetchone()
+    return dict(row) if row else None
+
+
 def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None):
     if not r: return 20,"无本轮记录，未证实受保护"
     if r["reason"]:return 21,"本轮记录了熔断，停止操作并核查现场"
@@ -107,7 +116,7 @@ def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None):
         blocks-=seg["start_blocks"]
         expected_blocks=seg["prompts"]
         if seg["confirmations"]!=1 or expected_blocks<errors:
-            return 28,"压缩后仍缺独立复核"
+            return 28,"仍缺独立复核"
     if r["passed"]!=2 or requests<2 or tools<errors+required or blocks!=expected_blocks:
         return 24,"证据不足，需要答题通过并至少检查一次后续工具"
     if live and info.get("active") is not True:
@@ -116,6 +125,8 @@ def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None):
 
 
 def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=False):
+    # Child threads share the parent session, but have independent turn evidence.
+    session=thread
     with readonly(HOME/"state_5.sqlite") as db:
         row=db.execute("select rollout_path from threads where id=?",(thread,)).fetchone()
     if not row: raise ValueError("当前会话没有本地索引")
@@ -127,6 +138,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
         db.row_factory=sqlite3.Row
         db.execute("BEGIN")
         seg=read_segment(db,key(session,turn))
+        net=read_network(db,key(session,turn))
         record=db.execute("""SELECT critical,passed,misses,requests,tool_checks,blocks,reason,
                              retries,compactions,failed_requests,touched FROM turns WHERE key=?""",
                           (key(session,turn),)).fetchone()
@@ -159,13 +171,17 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
             db.execute("BEGIN")
             k=key(session,turn)
             now=db.execute("SELECT reason,passed FROM turns WHERE key=?",(k,)).fetchone()
-            if not now or now["reason"] or now["passed"]!=2 or read_segment(db,k)!=seg:
+            if not now or now["reason"] or now["passed"]!=2 or read_segment(db,k)!=seg or read_network(db,k)!=net:
                 code,status=28,"校验时本轮检查发生变化，请重新核对"
-    if seg and code==0:
+    if net and code==0:
+        status="已核实本回合网络异常后的最新检查及后续工具调用"
+    elif seg and code==0:
         status="已核实最近一次压缩后的检查及后续工具调用"
     return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
            thread_suffix=thread[-8:],turn_suffix=turn[-8:],scope="live" if live else "history",
-           turn=info,guard=r,fingerprint=fp,post_compact=seg,diagnostic_counts=log_counts,backend_identity="unknown",pool_account_identity="unknown",
+           turn=info,guard=r,fingerprint=fp,network_recovery=net,
+           post_compact=seg if seg and seg["completed"] else None,
+           diagnostic_counts=log_counts,backend_identity="unknown",pool_account_identity="unknown",
            status=status,code=code)
 
 

@@ -67,6 +67,16 @@ wire_api="responses"
         self.assertEqual(self.audio(),"accepted")
         self.assertEqual(json.loads(self.calls[0].content).get("reasoning"),{"effort":"disabled"})
 
+    def test_child_uses_parent_session_and_distinct_thread(self):
+        self.context["thread"]="2"*36
+        self.assertEqual(self.audio(),"accepted")
+        self.assertEqual(self.calls[0].headers["session-id"],"1"*36)
+        self.assertEqual(self.calls[0].headers["thread-id"],"2"*36)
+        self.assertEqual(json.loads(self.calls[0].content)["prompt_cache_key"],"1"*36)
+        self.context["thread"]="wrong"
+        self.assertEqual(self.audio(),"no_thread")
+        self.assertEqual(len(self.calls),1)
+
     def test_unknown_release_avoids_guessing_wire_effort(self):
         for version in (None,"other","0.180.0","0.180.0-alpha.50"):
             with self.subTest(version=version):
