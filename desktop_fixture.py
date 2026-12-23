@@ -1,4 +1,6 @@
-"""Run Windows Codex with a disposable home and loopback fixture. No credentials."""
+"""Disposable Codex home and loopback provider. No real credentials.
+Use --compact-only for the mid-turn desktop hook/recovery smoke test.
+"""
 import http.server, json, os, sqlite3, tempfile, threading, time, sys
 from contextlib import closing
 from pathlib import Path
@@ -43,7 +45,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("openai-model","fixture-other")
         self.end_headers()
         tasks=s.commands
-        if s.n<=len(tasks):
+        if s.n<=len(tasks) and tasks[s.n-1]!="summary":
             command=tasks[s.n-1]
             if command=="answer":
                 with closing(sqlite3.connect(s.app/"turns.sqlite")) as db:
@@ -51,7 +53,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 command="Write-Output 'RGQA-"+dg.challenge(seed)[1]+"'"
             if command.startswith("fingerprint"):
                 probe=int(command[-1])
-                label="gpt-6.2-astra" if s.mode=="pool62" else dg.TARGET
+                suspect = s.mode=="pool62" or (s.mode=="compact" and 10<=s.n<=12)
+                label="gpt-6.2-astra" if suspect else dg.TARGET
                 samples=Path(__file__).parent/"fixtures"/(label+".json")
                 seq=json.loads(samples.read_bytes())[probe-1]["text"]
                 command=f"Write-Output 'RGFP{probe} "+" ".join(seq.split())+"'"
@@ -59,11 +62,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   "arguments":json.dumps({"cmd":command,"yield_time_ms":1000})}
         else:
             item={"id":"m","type":"message","role":"assistant","content":[{"type":"output_text","text":"TEST_OK"}]}
+        # Force a single genuine automatic compact between two tool calls.
+        tokens = 69000 if s.mode=="compact" and s.n==5 else 200
         resp={"id":"resp_"+str(s.n),"model":dg.TARGET}
         for evt in [{"type":"response.created","response":resp},
                     {"type":"response.output_item.done","item":item},
                     {"type":"response.completed","response":dict(resp,status="completed",output=[],
-                             usage={"input_tokens":200,"output_tokens":20,"total_tokens":220})}]:
+                             usage={"input_tokens":tokens,"output_tokens":20,"total_tokens":tokens+20})}]:
             self.wfile.write(("event: "+evt["type"]+"\ndata: "+json.dumps(evt)+"\n\n").encode())
             self.wfile.flush()
 
@@ -85,6 +90,8 @@ def run(cli,mode,model,critical,commands):
         (home/"config.toml").write_text(f'''model_provider="fixture"
 model="{model}"
 check_for_update_on_startup=false
+project_doc_max_bytes=0
+model_auto_compact_token_limit=32000
 [analytics]
 enabled=false
 [model_providers.fixture]
@@ -112,15 +119,15 @@ stream_max_retries=0
         runs=[]
         events=[]
         try:
-            data=c.rpc("thread/start",{"model":model, "cwd":str(workspace),"ephemeral":mode not in ("persistent","xhigh","pool62","pool63"),
+            data=c.rpc("thread/start",{"model":model, "cwd":str(workspace),"ephemeral":mode not in ("persistent","xhigh","pool62","pool63","compact"),
                         "sandbox":"read-only","approvalPolicy":"never","modelProvider":"fixture",
                         "config":{"web_search":"disabled"}})
             assert data["modelProvider"]=="fixture"
             tid=data["thread"]["id"]
-            flag="【关键】【指纹】" if mode=="explicit" else ("【关键】" if critical else "")
+            flag="【关键】【指纹】" if mode in ("explicit","compact") else ("【关键】" if critical else "")
             rep=c.rpc("turn/start",{"threadId":tid,"effort":"persistent" if mode in ("persistent","pool62","pool63") else "xhigh","input":[{"type":"text","text":flag+"Test fixture"}]})
             turnid=rep["turn"]["id"]
-            end=time.monotonic()+90
+            end=time.monotonic()+(170 if mode=="compact" else 90)
             while True:
                 m=c.ch.recv(end)
                 p=m.get("params",{})
@@ -129,6 +136,8 @@ stream_max_retries=0
                     h=p["run"]
                     runs.append((h["eventName"],h["status"]))
                     if h["status"]=="failed": print(str(h.get("entries"))[:340])
+                if name=="item/completed" and p["item"]["type"]=="contextCompaction":
+                    events.append("compacted")
                 if name=="model/rerouted":
                     events.append("reroute")
                 if name=="item/completed" and p["item"]["type"]=="commandExecution":
@@ -159,6 +168,17 @@ stream_max_retries=0
                 else:
                     assert audios==0 and fp==("persistent",3,"consistent","not_triggered")
                     assert stats[0][3]==2 and stats[0][-1]==0
+            if mode=="compact":
+                seg = db.execute("select completed,retries,total_retries from segments").fetchall()
+                fp = db.execute("select n,verdict,prediction from fp").fetchall()
+                assert events.count("compacted")==1 and runs.count(("postCompact","completed"))==1
+                assert runs.count(("stop","blocked"))==1 and runs[-1]==("stop","completed")
+                assert seg==[(1,2,2)] and fp==[(3,"consistent",dg.TARGET)], (seg,fp)
+                assert stats[0][1]=="" and stats[0][3]==2 and stats[0][-1]==3
+                assert [s for e,s in runs if e=="preToolUse"]==(
+                    ["completed"]*5+["blocked"]+(["completed"]*3+["blocked"])*2+["completed"]*5)
+                assert server.n==len(commands)+1
+                print("PostCompact 1, Stop continuation 1, conflicting group 1, clean confirmations 2")
             if mode in ("persistent","explicit","xhigh"):
                 fps=db.execute("select trigger,n,errors,verdict,prediction,audio from fp").fetchall()
                 print("fingerprint",fps)
@@ -182,6 +202,13 @@ stream_max_retries=0
 
 if __name__=="__main__":
     cli=Path(sys.argv[1]) if len(sys.argv)>1 else managed.CLI
+    if "--compact-only" in sys.argv[2:]:
+        # First summary is the compactor response. The second simulates a
+        # model trying to end the turn after a denial. Stop must continue it.
+        group = ["answer","fingerprint1","fingerprint2","fingerprint3"]
+        run(cli,"compact",dg.TARGET,False,
+            group+["Write-Output 'FIRST'","summary","Write-Output 'HELD'","summary"]+group*3+["Write-Output 'NEXT'"])
+        sys.exit(0)
     bad="Write-Output 'RGQA-0-0-Z'"
     run(cli,"wrong","gpt-6.2-astra",True,[])
     run(cli,"other","gpt-6.2-astra",False,[])

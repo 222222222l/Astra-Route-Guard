@@ -1,4 +1,4 @@
-"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.3.
+"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.6.
 No RPCs or additional inference. Never submits a test answer or edits the hook DB.
 """
 import argparse
@@ -78,7 +78,15 @@ def identify(prefix,latest,turns):
     return latest
 
 
-def decide(info,r,live,fp=None,expect_fp=False,require_auto=False):
+def read_segment(db,k):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='segments'").fetchone():
+        return None
+    row=db.execute("""SELECT revision,completed,retries,total_retries,last_issue,confirmations,
+                      start_tools,start_requests,start_blocks,prompts,nudged FROM segments WHERE key=?""",(k,)).fetchone()
+    return dict(row) if row else None
+
+
+def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None):
     if not r: return 20,"无本轮记录，未证实受保护"
     if r["reason"]:return 21,"本轮记录了熔断，停止操作并核查现场"
     if not r["critical"]:return 22,"仅普通监测，未进入关键模式"
@@ -91,7 +99,16 @@ def decide(info,r,live,fp=None,expect_fp=False,require_auto=False):
         return 28,"指纹检查进行中或未通过，停止关键操作"
     errors=(fp["errors"] if fp else 0)+r["misses"]
     required=5 if fp else 2
-    if r["passed"]!=2 or r["requests"]<2 or r["tool_checks"]<errors+required or r["blocks"]!=errors:
+    requests,tools,blocks=r["requests"],r["tool_checks"],r["blocks"]
+    expected_blocks=errors
+    if seg:
+        requests-=seg["start_requests"]
+        tools-=seg["start_tools"]
+        blocks-=seg["start_blocks"]
+        expected_blocks=seg["prompts"]
+        if seg["confirmations"]!=1 or expected_blocks<errors:
+            return 28,"压缩后仍缺独立复核"
+    if r["passed"]!=2 or requests<2 or tools<errors+required or blocks!=expected_blocks:
         return 24,"证据不足，需要答题通过并至少检查一次后续工具"
     if live and info.get("active") is not True:
         return 25,"未确认这是进行中的回合，禁止使用旧结果放行"
@@ -109,6 +126,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
     with readonly(APP/"turns.sqlite") as db:
         db.row_factory=sqlite3.Row
         db.execute("BEGIN")
+        seg=read_segment(db,key(session,turn))
         record=db.execute("""SELECT critical,passed,misses,requests,tool_checks,blocks,reason,
                              retries,compactions,failed_requests,touched FROM turns WHERE key=?""",
                           (key(session,turn),)).fetchone()
@@ -118,7 +136,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
                               (key(session,turn),)).fetchone()
             if result: fp=dict(result)
     r=dict(record) if record else None
-    code,status=decide(info,r,live,fp,expect_fp,require_auto)
+    code,status=decide(info,r,live,fp,expect_fp,require_auto,seg)
     log_counts=None
     try:
         with readonly(HOME/'logs_2.sqlite') as db:
@@ -135,9 +153,19 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
         again,bounds=metadata(path)
         if latest!=again or turn!=again or not bounds[again].get("active"):
             code,status=25,"校验期间回合变化，停止"
+        # A compaction or terminal warning can land during the log scan.
+        with readonly(APP/"turns.sqlite") as db:
+            db.row_factory=sqlite3.Row
+            db.execute("BEGIN")
+            k=key(session,turn)
+            now=db.execute("SELECT reason,passed FROM turns WHERE key=?",(k,)).fetchone()
+            if not now or now["reason"] or now["passed"]!=2 or read_segment(db,k)!=seg:
+                code,status=28,"校验时本轮检查发生变化，请重新核对"
+    if seg and code==0:
+        status="已核实最近一次压缩后的检查及后续工具调用"
     return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
            thread_suffix=thread[-8:],turn_suffix=turn[-8:],scope="live" if live else "history",
-           turn=info,guard=r,fingerprint=fp,diagnostic_counts=log_counts,backend_identity="unknown",pool_account_identity="unknown",
+           turn=info,guard=r,fingerprint=fp,post_compact=seg,diagnostic_counts=log_counts,backend_identity="unknown",pool_account_identity="unknown",
            status=status,code=code)
 
 

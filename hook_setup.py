@@ -1,4 +1,4 @@
-"""Install only our four reviewed user hook definitions using the Codex hooks/list inventory."""
+"""Install only our reviewed user hook definitions using the Codex hooks/list inventory."""
 import copy, re, hashlib, json, os, shutil, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
 import guard
@@ -35,7 +35,7 @@ class Client:
             if old is None: os.environ.pop("CODEX_HOME",None)
             else: os.environ["CODEX_HOME"]=old
         try:
-            self.rpc("initialize",{"clientInfo":{"name":"route_guard_setup","version":"1.5.0"}})
+            self.rpc("initialize",{"clientInfo":{"name":"route_guard_setup","version":"1.6.0"}})
             self.ch.send("initialized",{},False)
         except BaseException:
             self.ch.close()
@@ -69,7 +69,7 @@ def inventory(client,home,defs):
             if h["handlerType"]!="command" or h.get("async") or h["timeoutSec"]!=defs[event][0]["hooks"][0]["timeout"] or h.get("matcher") or not h["enabled"]:
                 raise RuntimeError("Unexpected hook fields")
             ours.append(h)
-    if len(ours)!=4 or len(set(x["eventName"] for x in ours))!=4:
+    if len(ours)!=len(defs) or len(set(x["eventName"] for x in ours))!=len(defs):
         raise RuntimeError(("Missing hook registrations",len(ours),data["warnings"][:2]))
     return ours
 
@@ -101,7 +101,7 @@ def merge(home,app,raw,defs):
         raise ValueError("Existing installation paused")
     if meta.exists():
         record=json.loads(meta.read_bytes())
-        if record.get("version") not in (None,"1.5.0") or raw is None or digest(raw)!=record.get("hooks_sha"):
+        if record.get("version") not in (None,"1.5.0","1.6.0") or raw is None or digest(raw)!=record.get("hooks_sha"):
             raise ValueError("Different installation or modified hooks. Kept intact.")
         old=installed_script(app)
         if record.get("version") is None:
@@ -109,14 +109,27 @@ def merge(home,app,raw,defs):
             previous=current["PreToolUse"][0]["hooks"][0]["command"].split(" -I -S -B ",1)[0]
             known={"9e4675b71adecb3f9c6ad77b09e9354ef3aaa3d2be98a5bc17961fb437ca67ff",
                    "8e14294a92595aa39b70a3a4580fa453910079dbd7a8084917c5c12cf80898ae"}
-            if digest(old.read_bytes()) not in known or doc!={"hooks":definitions(old,previous)}:
+            prior=definitions(old,previous)
+            prior={k:v for k,v in prior.items() if k not in ("PostCompact","Stop")}
+            if digest(old.read_bytes()) not in known or doc!={"hooks":prior}:
                 raise ValueError("Unknown installation")
-            slots={name:0 for name in defs}
+            slots={name:0 for name in prior}
         else:
             if record["script_sha"]!=digest(old.read_bytes()):raise ValueError("Changed hook script")
             slots=record["slots"]
+        expected=set(defs)
+        if record.get("version")!="1.6.0":
+            expected-= {"PostCompact","Stop"}
+        if set(slots)!=expected:
+            raise ValueError("Incomplete hook inventory")
         for name in defs:
-            current[name][slots[name]]=defs[name][0]
+            handlers=current.setdefault(name,[])
+            if name in slots:
+                handlers[slots[name]]=defs[name][0]
+            else:
+                # A pre-existing non-Guard compact/stop handler is not ours.
+                slots[name]=len(handlers)
+                handlers.extend(defs[name])
     else:
         if any((app/n).exists() for n in ("desktop_guard.py","engine","turns.sqlite")):
             raise ValueError("Missing prior install record")
@@ -183,7 +196,7 @@ def install(home,app,cli,cwd):
             client.close()
         if tomllib.loads(config.read_text(encoding="utf-8-sig"))!=expected or read(path)!=new:
             raise RuntimeError("Unexpected config change")
-        receipt=dict(version="1.5.0",script=script.name,script_sha=digest(src),slots=slots,
+        receipt=dict(version="1.6.0",script=script.name,script_sha=digest(src),slots=slots,
                      hooks_sha=digest(new),binding=pin,source=source)
         replace(meta,json.dumps(receipt).encode())
         check(home,app,cli,cwd)
