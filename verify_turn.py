@@ -1,4 +1,4 @@
-"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.8.
+"""Read-only, turn-scoped evidence checker for Route Guard desktop 1.9.
 No RPCs or additional inference. Never submits a test answer or edits the hook DB.
 """
 import argparse
@@ -103,20 +103,34 @@ def read_audio(db,k):
     return dict(row) if row else None
 
 
-def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None,audio=None):
+def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None,audio=None,policy=None):
+    if policy and policy['mode']=='off' and not r:return 30,'本轮设置已关闭检测'
     if not r: return 20,"无本轮记录，未证实受保护"
     if r["reason"]:return 21,"本轮记录了熔断，停止操作并核查现场"
     if not r["critical"]:return 22,"仅普通监测，未进入关键模式"
     if info.get("model")!=TARGET:return 23,"模型配置未核实或与目标不符"
     if not audio:
         return 24,"没有本轮音频回执，旧版记录不能用于新版放行"
-    if require_auto and (info.get("effort")!="persistent" or audio["trigger"]!="persistent"):
+    fp_only=audio["status"]=="disabled"
+    if audio["trigger"]=="policy":
+        if (not policy or policy["mode"] not in ("audio","fingerprint","both")
+                or policy["effort"]!=info.get("effort")
+                or fp_only!=(policy["mode"]=="fingerprint")
+                or bool(audio["needs_fp"])!=(policy["mode"] in ("fingerprint","both"))):
+            return 24,"检测记录与本轮规则不一致"
+    elif fp_only:
+        return 24,"缺少仅指纹规则"
+    if require_auto and (info.get("effort")!="persistent" or audio["trigger"] not in ("persistent","policy") or fp_only):
         return 29,"没有证实由本轮 Persistent 自动触发"
     if (expect_fp or audio["needs_fp"]) and not fp:
         return 27,"要求指纹检查，但没有本轮指纹记录"
     if fp and (not audio["needs_fp"] or fp["verdict"]!="consistent" or fp["prediction"]!=TARGET or fp["n"]!=3):
         return 28,"指纹检查进行中或未通过，停止关键操作"
-    if (audio["status"]!="accepted" or not audio["checked"] or not 1<=audio["attempts"]<=2
+    if fp_only:
+        if (not fp or fp["audio"]!="not_triggered" or audio["attempts"] or audio.get("total")
+                or audio["checked"] or audio["revision"]!=(seg["revision"] if seg else 0)):
+            return 24,"仅指纹记录不完整"
+    elif (audio["status"]!="accepted" or not audio["checked"] or not 1<=audio["attempts"]<=2
             or audio["stage"] not in ("UserPromptSubmit","PreToolUse")
             or audio["revision"]!=(seg["revision"] if seg else 0)):
         return 24,"当前阶段的音频请求未通过或已失效"
@@ -131,6 +145,7 @@ def decide(info,r,live,fp=None,expect_fp=False,require_auto=False,seg=None,audio
         return 24,"检查尚未完成，需至少核验一次后续工具"
     if live and info.get("active") is not True:
         return 25,"未确认这是进行中的回合，禁止使用旧结果放行"
+    if fp_only:return 0,"三条指纹及后续工具检查通过，未发送音频"
     return 0,("音频请求已接受，三条指纹和后续工具检查通过" if fp else "音频请求已接受，已检查后续工具")
 
 
@@ -147,6 +162,11 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
     with readonly(APP/"turns.sqlite") as db:
         db.row_factory=sqlite3.Row
         db.execute("BEGIN")
+        policy=None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_policy'").fetchone():
+            item=db.execute("SELECT mode,effort,source,network,compact FROM turn_policy WHERE key=?",
+                            (key(session,turn),)).fetchone()
+            if item:policy=dict(item)
         seg=read_segment(db,key(session,turn))
         net=read_network(db,key(session,turn))
         audio=read_audio(db,key(session,turn))
@@ -159,7 +179,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
                               (key(session,turn),)).fetchone()
             if result: fp=dict(result)
     r=dict(record) if record else None
-    code,status=decide(info,r,live,fp,expect_fp,require_auto,seg,audio)
+    code,status=decide(info,r,live,fp,expect_fp,require_auto,seg,audio,policy)
     log_counts=None
     try:
         with readonly(HOME/'logs_2.sqlite') as db:
@@ -190,7 +210,7 @@ def inspect(session,thread,suffix=None,live=True,expect_fp=False,require_auto=Fa
         status="已核实最近一次压缩后的检查及后续工具调用"
     return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
            thread_suffix=thread[-8:],turn_suffix=turn[-8:],scope="live" if live else "history",
-           turn=info,guard=r,audio=audio,fingerprint=fp,network_recovery=net,
+           turn=info,guard=r,policy=policy,audio=audio,fingerprint=fp,network_recovery=net,
            post_compact=seg if seg and seg["completed"] else None,
            diagnostic_counts=log_counts,backend_identity="unknown",pool_account_identity="unknown",
            status=status,code=code)
@@ -201,7 +221,7 @@ def main():
     ap.add_argument("--thread",help="明确指定同机主聊天 UUID，仅用于历史复核")
     ap.add_argument("--turn",help="同一聊天的回合 ID 或末尾 8 位，仅用于历史复核")
     ap.add_argument("--save",action="store_true",help="只保存不含对话正文的摘要")
-    ap.add_argument("--require-fp",action="store_true",help="要求本轮显式启用的三条指纹完成")
+    ap.add_argument("--require-fp",action="store_true",help="要求本轮三条指纹完成")
     ap.add_argument("--require-persistent",action="store_true",help="要求本轮确认为 Persistent 并由模式自动触发音频")
     args=ap.parse_args()
     try:

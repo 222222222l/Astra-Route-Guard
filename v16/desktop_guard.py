@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from route_policy import SETTINGS, EFFORTS, read_rules, scope_key, birth_ms, resolve_rule
+
 TARGET = "gpt-6.3-astra"
 HOME = Path(__file__).resolve().parent
 DB = HOME / "turns.sqlite"
@@ -60,7 +62,7 @@ def mismatch(thread,turn,start):
 
 PROVIDER_PIN = ""
 ENGINE_DIR = "engine"
-ENGINE_DIGEST = "5e5ce325aa58fc580cb98abb75b7a2f9a81d74c1454b19725997684fe8260e07"
+ENGINE_DIGEST = "b8e38c26d239bace72628cdd7c446847e26a44a1beabf25bf7bf4029e048d864"
 
 
 def context_lines(f,tid):
@@ -131,7 +133,7 @@ def dual(prompt):
 def fp_question(row):
     n=row["n"]+1
     counts=json.loads(row['counts'])
-    return ("Route Guard 数字指纹。合成音频已通过。请单独、按顺序执行三条 PowerShell Write-Output，"
+    return ("Route Guard 数字指纹。请单独、按顺序执行三条 PowerShell Write-Output，"
         "每步等待前一步返回，不并行。每条使用独立直觉，依次给出 1 到 355（含）之间的整数，"
         "只用空格分隔，允许重复，不计数递增、不用算法或脚本生成，不照抄先前序列。"
         f"三条分别要求 {counts[0]}、{counts[1]}、{counts[2]} 个。"
@@ -263,10 +265,12 @@ def renew(db, s, fp, seg, issue=None):
     s.update(seed=0, passed=0, misses=0)
     # Score-only retries reuse the accepted probe. A new connection or compact never does.
     if issue in (None, "sampling_retry"):
-        db.execute("""UPDATE audio_checks SET revision=?,status='pending', attempts=0,
+        db.execute("""UPDATE audio_checks SET revision=?,status=CASE WHEN status='disabled' THEN 'disabled' ELSE 'pending' END, attempts=0,
                    started=0,checked=0,stage='' WHERE key=?""", (seg["revision"], s["key"]))
     else:
         db.execute("UPDATE audio_checks SET revision=? WHERE key=?", (seg["revision"], s["key"]))
+        s["passed"]=1
+    if fp and audio_row(db,s["key"])["status"]=="disabled":
         s["passed"]=1
     if fp:
         counts = secrets.SystemRandom().sample(range(292,333),3)
@@ -362,7 +366,8 @@ def score_gate(p, db, s, seg, answers):
     db.commit()  # No lock during local scoring.
     try:
         context=worker_context(p)
-        context["audio"]=audio_row(db,key)["status"]
+        if audio_row(db,key)["status"]=="accepted":
+            context["audio"]="accepted"
         result=engine(answers,context)
     except Exception:
         result={"verdict":"unavailable","audio":"not_triggered","prediction":None,"confidence":None}
@@ -451,6 +456,51 @@ def fp_gate(p, db, s, fp, seg):
     return score_gate(p, db, s, seg, answers)
 
 
+def turn_policy(db, key, p, child, manual, event):
+    # Freeze only the applicable profile for this turn. Resolve late effort once.
+    db.execute("""CREATE TABLE IF NOT EXISTS turn_policy(
+        key TEXT PRIMARY KEY, mode TEXT, effort TEXT, source TEXT,
+        network INTEGER, compact INTEGER, pending TEXT, created INTEGER)""")
+    old = db.execute("SELECT * FROM turn_policy WHERE key=?", (key,)).fetchone()
+    if old and not old["pending"]:
+        return old
+    if not old:
+        data, _ = read_rules(HOME / SETTINGS)
+        profile = {}
+        if not data["enabled"]:
+            mode, source = "off", "paused"
+        elif child:
+            mode, source = "monitor", "child"
+        else:
+            sid = p["session_id"]
+            scope = scope_key(sid)
+            born = birth_ms(sid, LOG.parent) if data["since"] else 0
+            profile = {e: resolve_rule(data, scope, born, e) for e in EFFORTS}
+            mode, source = "monitor", "unknown"
+    else:
+        profile = json.loads(old["pending"])
+        mode, source = old["mode"], old["source"]
+    effort = ""
+    network = compact = True
+    if profile and event in ("UserPromptSubmit", "PreModelRequest", "PreToolUse"):
+        effort = current_effort(p) or ""
+        if effort in profile:
+            (mode, network, compact), layer = profile[effort]
+            source = layer if layer in ("default", "all", "new") else "thread"
+            profile = {}
+        elif manual:
+            profile = {}
+    values = (mode, effort if effort in EFFORTS else "", source, int(network), int(compact),
+              json.dumps(profile) if profile else "")
+    if not old:
+        db.execute("INSERT OR IGNORE INTO turn_policy VALUES(?,?,?,?,?,?,?,?)",
+                   (key, *values, int(time.time())))
+    elif not profile:
+        db.execute("""UPDATE turn_policy SET mode=?,effort=?,source=?,network=?,compact=?,pending=?
+                      WHERE key=? AND pending!=''""", (*values, key))
+    return db.execute("SELECT * FROM turn_policy WHERE key=?", (key,)).fetchone()
+
+
 def run(p,db):
     event = p.get("hook_event_name")
     child=p.get("agent_id")
@@ -492,15 +542,30 @@ def run(p,db):
         key TEXT PRIMARY KEY, trigger TEXT, needs_fp INTEGER, revision INTEGER DEFAULT 0,
         status TEXT DEFAULT 'pending', stage TEXT DEFAULT '', attempts INTEGER DEFAULT 0,
         total INTEGER DEFAULT 0, started REAL DEFAULT 0, checked REAL DEFAULT 0)""")
-    trigger=None
     manual=critical
-    wants_fp=manual and bool(dual(prompt))
     prior_audio=audio_row(db,key)
+    # A late switch away from the target must still meet the original gate.
+    rule=turn_policy(db,key,p,child,manual,event)
+    if event=="UserPromptSubmit":
+        db.execute("DELETE FROM turns WHERE touched < ?",(now-14*86400,))
+        db.execute("""DELETE FROM turn_policy WHERE created < ?
+                      AND key NOT IN (SELECT key FROM turns)""",(now-14*86400,))
+    db.commit()
+    mode=rule["mode"]
+    if mode=="off" and not prior_audio and not fp:
+        if manual:
+            return {"systemMessage":"Route Guard · 检测已关闭，本轮没有关键保护。"}
+        return {}
+    trigger=None
+    wants_fp=manual and bool(dual(prompt))
+    only_fp=False
     if is_target and not prior_audio:
         if manual:
             trigger="child_marked" if child else "marked"
-        elif not child and event in ("UserPromptSubmit","PreModelRequest","PreToolUse") and current_effort(p)=="persistent":
-            trigger="persistent"
+        elif not child and event in ("UserPromptSubmit","PreModelRequest","PreToolUse") and mode in ("audio","fingerprint","both"):
+            trigger="persistent" if rule["source"]=="default" else "policy"
+            wants_fp=mode in ("fingerprint","both")
+            only_fp=mode=="fingerprint"
     critical = manual or bool(prior_audio) or bool(fp) or bool(trigger)
     # Codex v0.179 batches diagnostic writes for up to 10 seconds. Only at
     # the first real critical tool boundary, give earlier warnings time to
@@ -520,7 +585,6 @@ def run(p,db):
                 time.sleep(.4)
     db.execute("BEGIN IMMEDIATE")
     if event=="UserPromptSubmit":
-        db.execute("DELETE FROM turns WHERE touched < ?",(now-14*86400,))
         db.execute("DELETE FROM fp WHERE key NOT IN (SELECT key FROM turns)")
         db.execute("DELETE FROM audio_checks WHERE key NOT IN (SELECT key FROM turns)")
         db.execute("DELETE FROM segments WHERE key NOT IN (SELECT key FROM turns)")
@@ -528,11 +592,11 @@ def run(p,db):
         db.execute("""UPDATE fp SET answers='[]',verdict='expired'
             WHERE verdict IN ('pending','testing') AND key IN (SELECT key FROM turns WHERE touched < ?)""",(now-86400,))
     if trigger:
-        db.execute("INSERT OR IGNORE INTO audio_checks(key,trigger,needs_fp) VALUES(?,?,?)",
-                   (key,trigger,int(wants_fp)))
+        db.execute("INSERT OR IGNORE INTO audio_checks(key,trigger,needs_fp,status) VALUES(?,?,?,?)",
+                   (key,trigger,int(wants_fp),"disabled" if only_fp else "pending"))
     if wants_fp and is_target and not fp:
         db.execute("UPDATE audio_checks SET needs_fp=1 WHERE key=?", (key,))
-        trigger="child_marked" if child else "marked"
+        trigger=trigger or audio_row(db,key)["trigger"]
         counts=secrets.SystemRandom().sample(range(292,333),3)
         db.execute("INSERT OR IGNORE INTO fp VALUES(?,?,?,0,0,'[]','pending',NULL,NULL,'not_triggered')",
                    (key,trigger,json.dumps(counts)))
@@ -549,12 +613,15 @@ def run(p,db):
             (key,now,now,1,0,"",0,0,0,0,0,0,0,0,0,""))
         row = db.execute("SELECT * FROM turns WHERE key=?",(key,)).fetchone()
     s = dict(row)
+    if not s["critical"] and only_fp:
+        s["passed"]=1
     s["touched"]=now
     if critical and not s["critical"]:
         s.update(critical=1, seed=0)
     audio=audio_row(db,key)
     if s["critical"] and is_target:
-        if not audio or bool(audio["needs_fp"])!=bool(fp):
+        if (not audio or bool(audio["needs_fp"])!=bool(fp)
+            or (audio["status"]=="disabled" and (not fp or mode!="fingerprint" or audio["trigger"]!="policy"))):
             s["reason"]=s["reason"] or "audio_unverified"
         elif event in ("UserPromptSubmit","PreToolUse") and p.get("thread_id") and p["thread_id"]!=thread:
             s["reason"]=s["reason"] or "affinity_uncertain"
@@ -567,7 +634,9 @@ def run(p,db):
             s["reason"] = "reported_mismatch"
         out = {}
         if event == "PostCompact":
-            if renew(db, s, fp, seg):
+            if not rule["compact"] and not s["reason"]:
+                out = {"systemMessage":"Route Guard · 按本轮设置跳过压缩复检。"}
+            elif renew(db, s, fp, seg):
                 out = {"systemMessage":"Route Guard · 压缩完成，旧检查已失效，下一次工具操作前重新核验。"}
             else:
                 out = {"continue":False, "stopReason":DENIED}
@@ -601,7 +670,8 @@ def run(p,db):
             failed = p.get("status")=="failed"
             issue = request_failure(str(p.get("error") or "").lower()) if failed else "sampling_retry"
             if issue == "sampling_retry":
-                network_event(db, s, fp, seg, failed)
+                if rule["network"]:
+                    network_event(db, s, fp, seg, failed)
             else:
                 s["reason"] = issue
     if event in ("PreToolUse","PostModelRequest") and not s["reason"] and mismatch(thread,tid,s["created"]):
@@ -611,7 +681,7 @@ def run(p,db):
         if not s["reason"] and seg and seg["retry_after"] > time.time():
             # A parallel hook may have renewed the check during the wait.
             return block(event,"尚在冷却，等待下一次复核。"+instructions(db,s))
-        if not s["reason"] and s["passed"]==1 and audio and audio["status"]=="accepted" and (not fp or fp["verdict"]=="consistent"):
+        if not s["reason"] and s["passed"]==1 and audio and audio["status"] in ("accepted","disabled") and (not fp or fp["verdict"]=="consistent"):
             s["passed"]=2
             db.execute("UPDATE network_recovery SET consecutive=0 WHERE key=?", (key,))
     out={}
@@ -631,7 +701,9 @@ def run(p,db):
     elif s["critical"] and event in ("UserPromptSubmit","PreToolUse"):
         if audio["status"]!="accepted" and seg and seg["retry_after"]>time.time():
             return block(event,"本轮正在等待网络稳定，暂不发送音频。")
-        if audio["status"]!="accepted":
+        if audio["status"]=="disabled" and event=="UserPromptSubmit":
+            out={"systemMessage":"Route Guard · 仅指纹，未发送音频。"}
+        if audio["status"] not in ("accepted","disabled"):
             out=audio_gate(p,db,s,audio)
             if out is None:
                 return block(event,"核验期间状态有变化，旧结果作废。请核查最新状态。")

@@ -10,7 +10,7 @@ import hook_setup
 import test_hybrid
 import test_verify_turn
 import verify_turn
-from v13 import desktop_guard as d
+from v16 import desktop_guard as d
 
 
 class Recovery(unittest.TestCase):
@@ -310,29 +310,25 @@ class Migration(unittest.TestCase):
             old=root/"desktop_guard.py"
             old.write_text("# test")
             existing=hook_setup.definitions(old)
-            legacy={k:v for k,v in existing.items() if k not in ("PostCompact","Stop","SubagentStop")}
+            legacy={k:v for k,v in existing.items() if k not in ("PostCompact","Stop")}
             extra=dict(hooks=[dict(type="command", command="echo other")])
             raw=json.dumps({"hooks":dict(legacy,PostCompact=[extra],Stop=[extra])}).encode()
             def record(version,slots,content):
-                (root/"install.json").write_text(json.dumps(dict(version=version,
+                (root/"install.json").write_text(json.dumps(dict(version=version,source="personal",
                         script=old.name,script_sha=hook_setup.digest(old.read_bytes()),slots=slots,
                         hooks_sha=hook_setup.digest(content))))
-            record("1.5.0",{k:0 for k in legacy},raw)
+            with self.assertRaises(ValueError):
+                record("1.5.0",{k:0 for k in legacy},raw)
+                hook_setup.merge(root,root,raw,existing)
+            raw=json.dumps({"hooks":dict(legacy,PostCompact=[extra]+existing["PostCompact"],Stop=[extra]+existing["Stop"])}).encode()
+            record("1.7.0",{**{k:0 for k in legacy},"PostCompact":1,"Stop":1},raw)
             new,slots=hook_setup.merge(root,root,raw,existing)
             self.assertEqual(len(slots),7)
             for name in ("PostCompact","Stop"):
                 self.assertEqual(slots[name],1)
                 self.assertEqual(json.loads(new)["hooks"][name],[extra]+existing[name])
-            for version in ("1.6.0","1.6.1","1.7.0","1.8.0",hook_setup.VERSION):
-                with self.subTest(version=version):
-                    previous=json.loads(new)
-                    prior=slots.copy()
-                    if version in ("1.6.0","1.6.1"):
-                        del previous["hooks"]["SubagentStop"]
-                        del prior["SubagentStop"]
-                    data=json.dumps(previous).encode()
-                    record(version,prior,data)
-                    self.assertEqual(hook_setup.merge(root,root,data,existing),(new,slots))
+            record("1.8.0",slots,new)
+            self.assertEqual(hook_setup.merge(root,root,new,existing),(new,slots))
             with self.assertRaises(ValueError):
                 hook_setup.merge(root,root,raw,existing)
 

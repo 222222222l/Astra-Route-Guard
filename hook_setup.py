@@ -2,12 +2,12 @@
 import copy, re, hashlib, json, os, shutil, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
 import guard
-from v13 import desktop_guard as dg
-from v13.engine.codex_provider import binding
+from v16 import desktop_guard as dg
+UPSTREAM="038fac8758ad4ece0398747c4d43cd750f302b69"
 
-VERSION="1.8.1"
+VERSION="1.9.0"
 HERE=Path(__file__).resolve().parent
-SOURCE=HERE/"v13/desktop_guard.py"
+SOURCE=HERE/"v16/desktop_guard.py"
 APP=guard.BASE/"desktop"
 USER=Path(os.getenv("CODEX_HOME") or Path.home()/".codex").resolve()
 
@@ -88,7 +88,7 @@ def replace(path,data):
 def installed_script(app):
     meta=app/"install.json"
     name=json.loads(meta.read_bytes()).get("script") if meta.exists() else None
-    if name and not re.fullmatch(r"desktop_guard(?:_[a-f0-9]{16})?\.py",name):
+    if name and name!="desktop_guard_132.py" and not re.fullmatch(r"desktop_guard(?:_[a-f0-9]{16})?\.py",name):
         raise ValueError("Unexpected install. Keep personal and company installs separate.")
     return app/(name or "desktop_guard.py")
 
@@ -102,28 +102,27 @@ def merge(home,app,raw,defs):
         raise ValueError("Existing installation paused")
     if meta.exists():
         record=json.loads(meta.read_bytes())
-        if record.get("source")=="personal" or record.get("version") not in (None,"1.5.0","1.6.0","1.6.1","1.7.0","1.8.0",VERSION) or raw is None or digest(raw)!=record.get("hooks_sha"):
+        if record.get("version") not in ("1.3.2","1.6.0","1.7.0","1.8.0",VERSION) or raw is None or digest(raw)!=record.get("hooks_sha"):
             raise ValueError("Different installation or modified hooks. Kept intact.")
         old=installed_script(app)
-        if record.get("version") is None:
-            # 1.4 shipped a dedicated hooks.json without a version field.
-            previous=current["PreToolUse"][0]["hooks"][0]["command"].split(" -I -S -B ",1)[0]
-            known={"9e4675b71adecb3f9c6ad77b09e9354ef3aaa3d2be98a5bc17961fb437ca67ff",
-                   "8e14294a92595aa39b70a3a4580fa453910079dbd7a8084917c5c12cf80898ae"}
-            prior=definitions(old,previous)
-            for name in ("UserPromptSubmit","PreToolUse"):
-                prior[name][0]["hooks"][0]["timeout"]=105 if name=="PreToolUse" else 6
-            prior={k:v for k,v in prior.items() if k not in ("PostCompact","Stop","SubagentStop")}
-            if digest(old.read_bytes()) not in known or doc!={"hooks":prior}:
-                raise ValueError("Unknown installation")
+        if record["version"]=="1.3.2":
+            # Only the reviewed personal 1.3.2 script and its four dedicated registrations.
+            prior={k:v for k,v in definitions(old).items() if k not in ("PostCompact","Stop","SubagentStop")}
+            prior["PreToolUse"][0]["hooks"][0]["timeout"]=105
+            prior["UserPromptSubmit"][0]["hooks"][0]["timeout"]=6
+            if (old.name!="desktop_guard_132.py" or
+                digest(old.read_bytes())!="13c0163b2e92855640af5ad28b9efc09bdcc05c15f557acc97076dae85e084c4"
+                or record["script_sha"]!=digest(old.read_bytes()) or doc!={"hooks":prior}):
+                raise ValueError("Personal hooks have changed")
             slots={name:0 for name in prior}
         else:
+            if record.get("source")!="personal":raise ValueError("Different provider installation")
             if record["script_sha"]!=digest(old.read_bytes()):raise ValueError("Changed hook script")
             slots=record["slots"]
         expected=set(defs)
         if record.get("version") not in ("1.7.0","1.8.0",VERSION):
             expected.discard("SubagentStop")
-        if record.get("version") in (None,"1.5.0"):
+        if record.get("version")=="1.3.2":
             expected-= {"PostCompact","Stop"}
         if set(slots)!=expected:
             raise ValueError("Incomplete hook inventory")
@@ -148,6 +147,55 @@ def merge(home,app,raw,defs):
     return json.dumps(doc,ensure_ascii=False,indent=2).encode(),slots
 
 
+
+def bundled(raw):
+    # Keep isolated Python hooks self-contained under their existing trust hash.
+    line=re.compile(rb"^from route_policy import [^\r\n]+",re.M)
+    if len(line.findall(raw))!=1:
+        raise ValueError("Missing policy import")
+    return line.sub(lambda m:(HERE/"route_policy.py").read_bytes(),raw)
+
+
+def panel_install(app):
+    raw=bundled((HERE/"settings.pyw").read_bytes())
+    compile(raw,"settings.pyw","exec")
+    target=app/("settings_"+digest(raw)[:16]+".pyw")
+    if target.is_symlink() or (target.exists() and target.read_bytes()!=raw):
+        raise ValueError("Changed settings panel")
+    if not target.exists():
+        with target.open("xb") as f:f.write(raw)
+    return target
+
+
+def shortcut(app):
+    if os.name!="nt":
+        return
+    record=json.loads((app/"install.json").read_bytes())
+    panel=app/record["panel"]
+    exe=Path(sys.executable).with_name("pythonw.exe")
+    if not exe.is_file() or not panel.is_file():
+        raise ValueError("Missing panel runtime")
+    # No user-supplied strings are interpolated into PowerShell source.
+    script=r"""
+    $ErrorActionPreference='Stop'
+    $shell=New-Object -ComObject WScript.Shell
+    $name=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Route Guard Settings.lnk'
+    $link=$shell.CreateShortcut($name)
+    if ((Test-Path -LiteralPath $name) -and $link.Description -ne 'Route Guard Settings') { throw 'Name in use' }
+    $link.TargetPath=$env:RG_SETTINGS_EXE
+    $link.Arguments='-I -B -X utf8 "'+$env:RG_SETTINGS_PANEL+'"'
+    $link.WorkingDirectory=Split-Path -LiteralPath $env:RG_SETTINGS_PANEL
+    $link.Description='Route Guard Settings'
+    $link.IconLocation="$env:SystemRoot\System32\shell32.dll,21"
+    $link.Save()
+    """
+    shell=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+    subprocess.run([str(shell),"-NoProfile","-NonInteractive","-Command",script],
+        env=dict(os.environ,RG_SETTINGS_EXE=str(exe),RG_SETTINGS_PANEL=str(panel)),
+        timeout=15,check=True,creationflags=subprocess.CREATE_NO_WINDOW)
+    print("Route Guard Settings",panel)
+
+
 def install(home,app,cli,cwd):
     home.mkdir(parents=True,exist_ok=True)
     app.mkdir(parents=True,exist_ok=True)
@@ -160,9 +208,9 @@ def install(home,app,cli,cwd):
         raise ValueError("Codex hooks are disabled in this profile.")
     if set(before.get("hooks",{}))-{"state"}:
         raise ValueError("Inline hooks found. Kept intact.")
-    pin,source=binding(home)
+    source="personal"
     eng="engine_"+dg.ENGINE_DIGEST[:16]
-    src=SOURCE.read_bytes().replace(b'PROVIDER_PIN = ""',b'PROVIDER_PIN = "'+pin.encode()+b'"')
+    src=bundled(SOURCE.read_bytes())
     src=src.replace(b'ENGINE_DIR = "engine"',b'ENGINE_DIR = "'+eng.encode()+b'"')
     script=app/("desktop_guard_"+digest(src)[:16]+".py")
     defs=definitions(script,raw=src)
@@ -180,6 +228,23 @@ def install(home,app,cli,cwd):
     test=runpy.run_path(str(script))["engine"](answers)
     if test.get("prediction")!=dg.TARGET:
         raise RuntimeError("Offline scorer failed. Check Python dependencies.")
+    previous={}
+    if home==USER and old_meta:
+        stamp=time.strftime("%Y%m%d-%H%M%S")
+        saved=app/("backup-"+json.loads(old_meta)["version"]+"-"+stamp)
+        saved.mkdir()
+        for p in (meta, path, installed_script(app)):shutil.copy2(p,saved/p.name)
+        if (app/"turns.sqlite").exists():
+            from contextlib import closing
+            import sqlite3
+            with closing(sqlite3.connect((app/"turns.sqlite").as_uri()+"?mode=ro",uri=True)) as db, \
+                 closing(sqlite3.connect(saved/"turns.sqlite")) as snapshot:
+                db.backup(snapshot)
+        cfg=home/("config.toml.before-190-"+stamp+".bak")
+        with cfg.open("xb") as f:f.write(old_cfg or b"")
+        previous=dict(previous=str(saved),previous_config=str(cfg))
+        print("Backup",saved,cfg)
+    panel=panel_install(app)
     expected=copy.deepcopy(before)
     if (old,old_cfg,old_meta)!=tuple(map(read,(path,config,meta))):raise RuntimeError("Concurrent edit")
     replace(path,new)
@@ -201,8 +266,9 @@ def install(home,app,cli,cwd):
             client.close()
         if tomllib.loads(config.read_text(encoding="utf-8-sig"))!=expected or read(path)!=new:
             raise RuntimeError("Unexpected config change")
-        receipt=dict(version=VERSION,script=script.name,script_sha=digest(src),slots=slots,
-                     hooks_sha=digest(new),binding=pin,source=source)
+        receipt=dict(version=VERSION,index_home=str(home),panel=panel.name,script=script.name,script_sha=digest(src),slots=slots,
+                     hooks_sha=digest(new),source=source,engine_sha=dg.ENGINE_DIGEST,
+                     personal_base=UPSTREAM,core_sha=digest(SOURCE.read_bytes()),after_sha=digest(read(config)),**previous)
         replace(meta,json.dumps(receipt).encode())
         check(home,app,cli,cwd)
     except BaseException:
@@ -225,9 +291,12 @@ def check(home,app,cli,cwd):
         print("HOOKS",[(h["eventName"],h["trustStatus"]) for h in hooks])
         if not all(h["trustStatus"]=="trusted" for h in hooks):raise RuntimeError("Review required")
         record=json.loads((app/"install.json").read_bytes())
-        pin,source=binding(home)
-        if record.get("binding")!=pin:raise ValueError("Provider has changed. Reinstall to rebind.")
-        print("Audio configuration:",source if pin else "unavailable ("+source+")")
+        script=installed_script(app)
+        if (record.get("source")!="personal" or digest(script.read_bytes())!=record["script_sha"]
+            or digest((home/"hooks.json").read_bytes())!=record["hooks_sha"]
+            or record.get("engine_sha")!=dg.ENGINE_DIGEST):
+            raise ValueError("Personal install receipt mismatch")
+        print("Personal audio via the pinned local CLI on verified OpenAI sessions")
     finally:
         client.close()
 
@@ -252,7 +321,12 @@ if __name__=="__main__":
         if not cli.is_absolute() or not cli.is_file():raise SystemExit("Expected the full path to codex.exe.")
         try:
             if sys.argv[1]=="fixture":install(cwd/"home",cwd/"app",cli,cwd)
-            elif sys.argv[1]=="install":install(USER,APP,cli,cwd)
+            elif sys.argv[1]=="install":
+                import tkinter
+                install(USER,APP,cli,cwd)
+                try:shortcut(APP)
+                except (ValueError,OSError,subprocess.SubprocessError):
+                    print("Shortcut unavailable. Use Settings.cmd instead.")
             elif sys.argv[1]=="check":check(USER,APP,cli,cwd)
             else:raise SystemExit("fixture, install or check")
         except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:

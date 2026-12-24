@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from v13 import desktop_guard as d
+from v16 import desktop_guard as d
 
 
 class TestDesktop(unittest.TestCase):

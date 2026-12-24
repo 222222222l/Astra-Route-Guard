@@ -19,7 +19,7 @@ def switch(mode,home,app):
     raw=src.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=receipt["hooks_sha"]:
         raise RuntimeError("钩子定义已经修改，请使用 Codex 设置单独停用。")
-    if json.loads(raw)!={"hooks":definitions(installed_script(app))}:
+    if mode=="resume" and json.loads(raw)!={"hooks":definitions(installed_script(app))}:
         raise RuntimeError("脚本或解释器已更改，请重新审阅。")
     src.rename(dst)
     print("Route Guard 已暂停。" if mode=="pause" else "Route Guard 已恢复。")

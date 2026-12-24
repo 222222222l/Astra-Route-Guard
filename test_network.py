@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import test_compaction
 import verify_turn
-from v13 import desktop_guard as d
+from v16 import desktop_guard as d
 
 
 class Network(unittest.TestCase):
