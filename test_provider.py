@@ -65,6 +65,13 @@ wire_api="responses"
         self.assertEqual(status,"accepted")
         self.assertEqual(len(self.calls),1)
 
+    def test_new_desktop_efforts(self):
+        self.context["version"]="0.180.0-alpha.5.1"
+        for effort,wire in (("persistent","disabled"),("minimal","minimal"),("none","none")):
+            self.context["effort"]=effort
+            self.assertEqual(self.audio(),"accepted")
+            self.assertEqual(json.loads(self.calls[-1].content)["reasoning"]["effort"],wire)
+
     def test_matching_environment(self):
         self.assertEqual(self.audio(),"accepted")
         request=self.calls[0]

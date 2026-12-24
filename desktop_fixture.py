@@ -166,6 +166,14 @@ stream_max_retries={3 if mode=="network" else 0}
                         "config":{"web_search":"disabled"}})
             assert data["modelProvider"]=="fixture"
             tid=data["thread"]["id"]
+            if mode.startswith("rule_"):
+                import route_policy as policy
+                data=policy.defaults()
+                scope=policy.scope_key(tid) if mode!="rule_new" else "new"
+                if scope=="new":data["since"]=1
+                choice={"rule_fp":"fingerprint","rule_off":"off","rule_new":"both"}[mode]
+                policy.set_row(data,scope,"xhigh",[choice,True,True])
+                policy.save_rules(app/policy.SETTINGS,data,None)
             marked=mode in ("explicit","pool62")
             flag="【关键】【指纹】" if marked else ("【关键】" if critical else "")
             auto=mode in ("persistent","pool62","pool63","network","compact")
@@ -201,6 +209,21 @@ stream_max_retries={3 if mode=="network" else 0}
             print("audio",audio,"fingerprint",fp)
             assert not getattr(server,"initial_qa",False)
             assert not any(status=="failed" for e,status in runs)
+            if mode.startswith("rule_"):
+                policy=db.execute("SELECT mode,effort,source FROM turn_policy WHERE key=?",(dg.fingerprint(tid,turnid),)).fetchone()
+                assert policy==(choice,"xhigh","new" if mode=="rule_new" else "thread"),policy
+                assert server.n==len(commands)+1
+                if mode=="rule_off":
+                    assert not audio and not fp and not stats and not server.initial_fp
+                    return
+                assert fp==[("policy",3,"consistent","not_triggered")] and server.initial_fp
+                assert stats[0][1]=="" and stats[0][3]==2 and stats[0][-1]==0
+                if mode=="rule_fp":
+                    assert audio==[("policy","disabled","",0)] and not any(x[4] for x in server.captures)
+                else:
+                    assert audio==[("policy","accepted","UserPromptSubmit",1)]
+                    if not PERSONAL:assert server.captures[0][4] and server.captures[0][-1]=="xhigh"
+                return
             if mode in ("other","wrong","xhigh"):
                 assert not audio and not fp
                 if mode=="other":assert not stats and server.n==1
@@ -256,6 +279,10 @@ stream_max_retries={3 if mode=="network" else 0}
 
 if __name__=="__main__":
     cli=Path(sys.argv[1]) if len(sys.argv)>1 else managed.CLI
+    if "--settings-only" in sys.argv[2:]:
+        for mode in ("rule_fp","rule_new","rule_off"):
+            run(cli,mode,dg.TARGET,False,([] if mode=="rule_off" else ["fingerprint1","fingerprint2","fingerprint3"])+["Write-Output 'OK'"])
+        sys.exit(0)
     if "--network-only" in sys.argv[2:]:
         run(cli,"network",dg.TARGET,False,["Write-Output 'FIRST'","drop","drop","Write-Output 'HELD'","summary","Write-Output 'NEXT'"])
         sys.exit(0)

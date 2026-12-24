@@ -19,6 +19,7 @@ MAX_BYTES=2*1024*1024
 PERSISTENT_WIRE_EFFORT = {
     "0.179.0": "disabled",
     "0.180.0-alpha.5": "disabled",
+    "0.180.0-alpha.5.1": "disabled",
 }
 
 class Stop(Exception):
@@ -123,7 +124,7 @@ class Gateway:
         self.api="responses" if desktop else os.environ.get("ASTRA_API","responses")
         self.url=endpoint(desktop["base"] if desktop else os.environ.get("ASTRA_BASE_URL",""),self.api)
         self.effort=desktop["effort"] if desktop else os.environ.get("ASTRA_EFFORT","persistent")
-        if self.effort not in ("default","low","medium","high","xhigh","max","persistent"):
+        if self.effort not in ("default","low","medium","high","xhigh","max","persistent") and not (desktop and self.effort in ("minimal","none")):
             raise Stop("invalid_effort")
         if desktop and self.effort=="persistent":
             self.effort=PERSISTENT_WIRE_EFFORT.get(desktop.get("version"),"default")

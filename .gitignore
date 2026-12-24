@@ -24,3 +24,5 @@ dist/
 *.zip
 *.tgz
 *.zst
+detection.json
+*.lnk
